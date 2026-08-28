@@ -25,6 +25,7 @@ use std::sync::LazyLock;
 use v3::subindex::SubIndexType;
 
 pub mod bq;
+pub mod diskann;
 pub mod distributed;
 pub mod flat;
 pub mod graph;
