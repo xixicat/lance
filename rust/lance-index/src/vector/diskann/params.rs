@@ -8,6 +8,7 @@ use lance_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 
 use super::{DEFAULT_MAX_OCCLUSION_SIZE, GRAPH_SLACK_FACTOR};
+use crate::vector::Query;
 
 /// Where the Vamana graph adjacency is stored during build and search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, DeepSizeOf)]
@@ -187,6 +188,18 @@ pub struct DiskannQueryParams {
     pub upper_bound: Option<f32>,
     /// Distance from the query vector to the partition centroid (IVF context).
     pub dist_q_c: f32,
+}
+
+impl From<&Query> for DiskannQueryParams {
+    fn from(query: &Query) -> Self {
+        let k = query.k * query.refine_factor.unwrap_or(1) as usize;
+        Self {
+            l_search: query.ef.unwrap_or(k + k / 2),
+            lower_bound: query.lower_bound,
+            upper_bound: query.upper_bound,
+            dist_q_c: query.dist_q_c,
+        }
+    }
 }
 
 #[cfg(test)]

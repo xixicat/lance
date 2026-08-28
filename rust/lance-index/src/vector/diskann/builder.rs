@@ -3,26 +3,40 @@
 
 //! Static in-memory Vamana graph construction.
 
+use std::collections::{BinaryHeap, VecDeque};
+use std::fmt::Debug;
 use std::sync::Arc;
 
 use arrow::array::AsArray;
-use arrow_array::{ArrayRef, Float32Array, types::Float32Type};
+use arrow_array::{ArrayRef, Float32Array, RecordBatch, UInt64Array, types::Float32Type};
 use crossbeam_queue::ArrayQueue;
+use itertools::Itertools;
+use lance_core::deepsize::DeepSizeOf;
+use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_core::{Error, Result};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use roaring::RoaringBitmap;
+use tracing::instrument;
 
 use super::graph::{VamanaGraph, VamanaGraphBuilder};
-use super::params::{DiskannBuildParams, DiskannStorageType};
+use super::params::{DiskannBuildParams, DiskannQueryParams, DiskannStorageType};
 use super::prune::{PruneKind, PruneScratch, prune_kind, robust_prune};
 use super::search::{SearchScratch, vamana_search};
-use super::{NodeId, VAMANA_BUILD_RNG_SEED};
+use super::storage::{VamanaMetadata, decode_graph, encode_graph};
+use super::{DISKANN_METADATA_KEY, DISKANN_TYPE, NodeId, VAMANA_BUILD_RNG_SEED, VECTOR_ID_FIELD};
+use crate::metrics::MetricsCollector;
+use crate::prefilter::PreFilter;
+use crate::vector::VECTOR_RESULT_SCHEMA;
 use crate::vector::flat::storage::FlatFloatStorage;
-use crate::vector::graph::{BorrowingGraph, OrderedNode, VisitedGenerator};
+use crate::vector::graph::{
+    BorrowingGraph, DISTS_FIELD, NEIGHBORS_FIELD, OrderedFloat, OrderedNode, Visited,
+    VisitedGenerator,
+};
 use crate::vector::storage::{DistCalculator, VectorStore};
+use crate::vector::v3::subindex::IvfSubIndex;
 
 struct VamanaCore {
     params: DiskannBuildParams,
@@ -78,6 +92,53 @@ impl Vamana {
     pub fn visited_generator_queue(&self) -> &ArrayQueue<VisitedGenerator> {
         &self.inner.visited_generator_queue
     }
+
+    /// Empty graph used when loading a zero-row batch.
+    pub fn empty() -> Self {
+        from_parts(
+            DiskannBuildParams::default(),
+            VamanaGraph::Built(VamanaGraphBuilder::with_capacity(0)),
+            0,
+            RoaringBitmap::new(),
+        )
+    }
+
+    /// Metadata persisted in the Arrow batch schema under [`DISKANN_METADATA_KEY`].
+    pub fn metadata(&self) -> VamanaMetadata {
+        VamanaMetadata {
+            entry_point: self.inner.entry_point,
+            params: self.inner.params.clone(),
+            node_len: None,
+            num_nodes: self.len() as u32,
+            deleted: self.inner.deleted.clone(),
+        }
+    }
+}
+
+impl Debug for Vamana {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Vamana(num_nodes: {}, entry_point: {})",
+            self.len(),
+            self.entry_point()
+        )
+    }
+}
+
+impl DeepSizeOf for Vamana {
+    fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
+        self.inner.deep_size_of_children(context)
+    }
+}
+
+impl DeepSizeOf for VamanaCore {
+    fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
+        self.params.deep_size_of_children(context)
+            + self.graph.deep_size_of_children(context)
+            + self.deleted.serialized_size()
+        // Skipping the visited_generator_queue
+    }
 }
 
 fn new_visited_queue(n: usize) -> Arc<ArrayQueue<VisitedGenerator>> {
@@ -89,17 +150,31 @@ fn new_visited_queue(n: usize) -> Arc<ArrayQueue<VisitedGenerator>> {
     queue
 }
 
-fn finish(params: DiskannBuildParams, graph: VamanaGraphBuilder, entry_point: NodeId) -> Vamana {
+fn from_parts(
+    params: DiskannBuildParams,
+    graph: VamanaGraph,
+    entry_point: NodeId,
+    deleted: RoaringBitmap,
+) -> Vamana {
     let n = graph.len();
     Vamana {
         inner: Arc::new(VamanaCore {
             params,
-            graph: VamanaGraph::Built(graph),
+            graph,
             entry_point,
-            deleted: RoaringBitmap::new(),
+            deleted,
             visited_generator_queue: new_visited_queue(n),
         }),
     }
+}
+
+fn finish(params: DiskannBuildParams, graph: VamanaGraphBuilder, entry_point: NodeId) -> Vamana {
+    from_parts(
+        params,
+        VamanaGraph::Built(graph),
+        entry_point,
+        RoaringBitmap::new(),
+    )
 }
 
 /// Build an in-memory Vamana graph over `storage`.
@@ -300,6 +375,269 @@ fn add_backedges(
     Ok(())
 }
 
+impl Vamana {
+    fn search_graph(
+        &self,
+        query: ArrayRef,
+        params: &DiskannQueryParams,
+        storage: &impl VectorStore,
+        bitset: Option<&Visited>,
+        visited_generator: &mut VisitedGenerator,
+    ) -> Vec<OrderedNode> {
+        let dist_calc = storage.dist_calculator(query, params.dist_q_c);
+        let mut visited = visited_generator.generate(storage.len().max(1));
+        let mut scratch = SearchScratch::new();
+        vamana_search(
+            self.graph(),
+            self.entry_point(),
+            &dist_calc,
+            params.l_search,
+            bitset,
+            self.params().prefetch_distance,
+            &mut visited,
+            &mut scratch,
+        )
+    }
+
+    fn flat_search(
+        &self,
+        storage: &impl VectorStore,
+        query: ArrayRef,
+        k: usize,
+        prefilter_bitset: Visited,
+        params: &DiskannQueryParams,
+    ) -> Vec<OrderedNode> {
+        let lower_bound: OrderedFloat = params.lower_bound.unwrap_or(f32::MIN).into();
+        let upper_bound: OrderedFloat = params.upper_bound.unwrap_or(f32::MAX).into();
+
+        let dist_calc = storage.dist_calculator(query, params.dist_q_c);
+        let mut heap = BinaryHeap::<OrderedNode>::with_capacity(k);
+
+        match self.params().prefetch_distance {
+            Some(ahead) if ahead > 0 => {
+                let mut ids_iter = prefilter_bitset.iter_ones().map(|i| i as u32);
+                let mut buffer = VecDeque::with_capacity(ahead + 1);
+                for _ in 0..=ahead {
+                    if let Some(id) = ids_iter.next() {
+                        buffer.push_back(id);
+                    } else {
+                        break;
+                    }
+                }
+
+                while let Some(node_id) = buffer.pop_front() {
+                    if let Some(&prefetch_id) = buffer.get(ahead - 1) {
+                        dist_calc.prefetch(prefetch_id);
+                    }
+                    if let Some(next) = ids_iter.next() {
+                        buffer.push_back(next);
+                    }
+
+                    let dist: OrderedFloat = dist_calc.distance(node_id).into();
+                    if dist < lower_bound || dist >= upper_bound {
+                        continue;
+                    }
+                    if heap.len() < k {
+                        heap.push((dist, node_id).into());
+                    } else if dist < heap.peek().expect("heap is non-empty").dist {
+                        heap.pop();
+                        heap.push((dist, node_id).into());
+                    }
+                }
+            }
+            _ => {
+                for node_id in prefilter_bitset.iter_ones().map(|i| i as u32) {
+                    let dist: OrderedFloat = dist_calc.distance(node_id).into();
+                    if dist < lower_bound || dist >= upper_bound {
+                        continue;
+                    }
+                    if heap.len() < k {
+                        heap.push((dist, node_id).into());
+                    } else if dist < heap.peek().expect("heap is non-empty").dist {
+                        heap.pop();
+                        heap.push((dist, node_id).into());
+                    }
+                }
+            }
+        };
+        heap.into_sorted_vec()
+    }
+}
+
+fn results_to_batch(
+    results: Vec<OrderedNode>,
+    storage: &impl VectorStore,
+    k: usize,
+    params: &DiskannQueryParams,
+) -> Result<RecordBatch> {
+    let lower: OrderedFloat = params.lower_bound.unwrap_or(f32::MIN).into();
+    let upper: OrderedFloat = params.upper_bound.unwrap_or(f32::MAX).into();
+    let (row_ids, dists): (Vec<_>, Vec<_>) = results
+        .into_iter()
+        .filter(|r| r.dist >= lower && r.dist < upper)
+        .map(|r| (storage.row_id(r.id), r.dist.0))
+        .unique_by(|r| r.0)
+        .take(k)
+        .unzip();
+    let row_ids = Arc::new(UInt64Array::from(row_ids));
+    let distances = Arc::new(Float32Array::from(dists));
+    Ok(RecordBatch::try_new(
+        VECTOR_RESULT_SCHEMA.clone(),
+        vec![distances, row_ids],
+    )?)
+}
+
+impl IvfSubIndex for Vamana {
+    type BuildParams = DiskannBuildParams;
+    type QueryParams = DiskannQueryParams;
+
+    fn load(data: RecordBatch) -> Result<Self>
+    where
+        Self: Sized,
+    {
+        if data.num_rows() == 0 {
+            return Ok(Self::empty());
+        }
+
+        let (loaded, metadata) = decode_graph(data)?;
+        Ok(from_parts(
+            metadata.params,
+            VamanaGraph::Loaded(Arc::new(loaded)),
+            metadata.entry_point,
+            metadata.deleted,
+        ))
+    }
+
+    fn name() -> &'static str {
+        DISKANN_TYPE
+    }
+
+    fn metadata_key() -> &'static str {
+        DISKANN_METADATA_KEY
+    }
+
+    fn index_on_full_precision() -> bool {
+        true
+    }
+
+    fn schema() -> arrow_schema::SchemaRef {
+        arrow_schema::Schema::new(vec![
+            VECTOR_ID_FIELD.clone(),
+            NEIGHBORS_FIELD.clone(),
+            DISTS_FIELD.clone(),
+        ])
+        .into()
+    }
+
+    #[instrument(level = "debug", skip(self, query, storage, prefilter, _metrics))]
+    fn search(
+        &self,
+        query: ArrayRef,
+        k: usize,
+        params: Self::QueryParams,
+        storage: &impl VectorStore,
+        prefilter: Arc<dyn PreFilter>,
+        _metrics: &dyn MetricsCollector,
+    ) -> Result<RecordBatch> {
+        if params.l_search < k {
+            return Err(Error::index(
+                "l_search must be greater than or equal to k".to_string(),
+            ));
+        }
+
+        if self.is_empty() {
+            return Ok(RecordBatch::new_empty(VECTOR_RESULT_SCHEMA.clone()));
+        }
+
+        let mut prefilter_generator = self
+            .inner
+            .visited_generator_queue
+            .pop()
+            .unwrap_or_else(|| VisitedGenerator::new(storage.len()));
+        let mut search_generator = self
+            .inner
+            .visited_generator_queue
+            .pop()
+            .unwrap_or_else(|| VisitedGenerator::new(storage.len()));
+
+        let deleted = &self.inner.deleted;
+        let results = if prefilter.is_empty() && deleted.is_empty() {
+            self.search_graph(query, &params, storage, None, &mut search_generator)
+        } else {
+            let mut keep = prefilter_generator.generate(storage.len());
+            if prefilter.is_empty() {
+                for id in 0..storage.len() as u32 {
+                    if !deleted.contains(id) {
+                        keep.insert(id);
+                    }
+                }
+            } else {
+                let indices = prefilter.filter_row_ids(Box::new(storage.row_ids()));
+                for index in indices {
+                    let id = index as u32;
+                    if !deleted.contains(id) {
+                        keep.insert(id);
+                    }
+                }
+            }
+            let remained = keep.count_ones();
+            if remained == storage.len() {
+                drop(keep);
+                self.search_graph(query, &params, storage, None, &mut search_generator)
+            } else if remained < self.len() * 10 / 100 {
+                self.flat_search(storage, query, k, keep, &params)
+            } else {
+                self.search_graph(query, &params, storage, Some(&keep), &mut search_generator)
+            }
+        };
+
+        let _ = self.inner.visited_generator_queue.push(prefilter_generator);
+        let _ = self.inner.visited_generator_queue.push(search_generator);
+
+        results_to_batch(results, storage, k, &params)
+    }
+
+    fn index_vectors(storage: &impl VectorStore, params: Self::BuildParams) -> Result<Self>
+    where
+        Self: Sized,
+    {
+        build_vamana(storage, params)
+    }
+
+    fn remap(&self, _mapping: &RowAddrRemap, store: &impl VectorStore) -> Result<Self>
+    where
+        Self: Sized,
+    {
+        if store.len() == self.len() {
+            return Ok(self.clone());
+        }
+        Err(Error::not_supported(
+            "DiskANN remap that changes partition size needs optimize/merge rebuild \
+             (full-precision vectors are not stored in the index)"
+                .to_string(),
+        ))
+    }
+
+    fn to_batch(&self) -> Result<RecordBatch> {
+        match &self.inner.graph {
+            VamanaGraph::Loaded(graph) => {
+                let metadata = serde_json::to_string(&self.metadata())
+                    .map_err(|e| Error::index(format!("Failed to encode DiskANN metadata: {e}")))?;
+                let mut schema_metadata = graph.batch.schema_ref().metadata().clone();
+                schema_metadata.insert(DISKANN_METADATA_KEY.to_string(), metadata);
+                let schema = graph
+                    .batch
+                    .schema()
+                    .as_ref()
+                    .clone()
+                    .with_metadata(schema_metadata);
+                Ok(graph.batch.clone().with_schema(Arc::new(schema))?)
+            }
+            VamanaGraph::Built(graph) => encode_graph(graph, &self.metadata()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -311,11 +649,15 @@ mod tests {
     use lance_testing::datagen::generate_random_array;
 
     use super::{Vamana, build_vamana};
-    use crate::vector::diskann::params::DiskannBuildParams;
+    use crate::metrics::NoOpMetricsCollector;
+    use crate::prefilter::NoFilter;
+    use crate::vector::VECTOR_RESULT_SCHEMA;
+    use crate::vector::diskann::params::{DiskannBuildParams, DiskannQueryParams};
     use crate::vector::diskann::search::{SearchScratch, vamana_search};
     use crate::vector::flat::storage::FlatFloatStorage;
     use crate::vector::graph::VisitedGenerator;
     use crate::vector::storage::{DistCalculator, VectorStore};
+    use crate::vector::v3::subindex::IvfSubIndex;
 
     fn l2_store(n: usize, dim: usize) -> (FixedSizeListArray, FlatFloatStorage) {
         let data = generate_random_array(n * dim);
@@ -453,5 +795,191 @@ mod tests {
             mean_recall >= 0.5,
             "mean recall {mean_recall} below 0.5 (k={K}, l_search={L_SEARCH}, nq={NQ})"
         );
+    }
+
+    fn query_params(l_search: usize) -> DiskannQueryParams {
+        DiskannQueryParams {
+            l_search,
+            lower_bound: None,
+            upper_bound: None,
+            dist_q_c: 0.0,
+        }
+    }
+
+    fn search_row_ids(
+        vamana: &Vamana,
+        store: &FlatFloatStorage,
+        query: ArrayRef,
+        k: usize,
+        l_search: usize,
+    ) -> Vec<u64> {
+        use arrow::array::AsArray;
+        use arrow::datatypes::UInt64Type;
+        use lance_core::ROW_ID;
+
+        let batch = vamana
+            .search(
+                query,
+                k,
+                query_params(l_search),
+                store,
+                Arc::new(NoFilter),
+                &NoOpMetricsCollector,
+            )
+            .unwrap();
+        batch[ROW_ID].as_primitive::<UInt64Type>().values().to_vec()
+    }
+
+    #[test]
+    fn to_batch_load_preserves_neighbors_and_search() {
+        const N: usize = 128;
+        const DIM: usize = 16;
+        const K: usize = 10;
+        const L_SEARCH: usize = 64;
+        let (fsl, store) = l2_store(N, DIM);
+        let built = Vamana::index_vectors(&store, DiskannBuildParams::default()).unwrap();
+        assert!(!matches!(
+            built.graph(),
+            crate::vector::diskann::graph::VamanaGraph::Loaded(_)
+        ));
+
+        let batch = built.to_batch().unwrap();
+        let loaded = Vamana::load(batch).unwrap();
+        assert!(matches!(
+            loaded.graph(),
+            crate::vector::diskann::graph::VamanaGraph::Loaded(_)
+        ));
+        assert_eq!(loaded.len(), built.len());
+        assert_eq!(loaded.entry_point(), built.entry_point());
+        for id in 0..N as u32 {
+            assert_eq!(
+                loaded.neighbors(id),
+                built.neighbors(id),
+                "neighbor list mismatch at node {id} after load"
+            );
+        }
+
+        let query = fsl.value(0);
+        let built_ids = search_row_ids(&built, &store, query.clone(), K, L_SEARCH);
+        let loaded_ids = search_row_ids(&loaded, &store, query, K, L_SEARCH);
+        assert_eq!(built_ids, loaded_ids);
+
+        // Loaded to_batch must round-trip (IVF partition cache re-serializes).
+        let reloaded = Vamana::load(loaded.to_batch().unwrap()).unwrap();
+        assert_eq!(
+            search_row_ids(&reloaded, &store, fsl.value(0), K, L_SEARCH),
+            loaded_ids
+        );
+        for id in 0..N as u32 {
+            assert_eq!(reloaded.neighbors(id), built.neighbors(id));
+        }
+    }
+
+    #[test]
+    fn load_rejects_misaligned_vector_id() {
+        use arrow::array::AsArray;
+        use arrow::datatypes::UInt32Type;
+        use arrow_array::{RecordBatch, UInt32Array};
+        use lance_core::Error;
+
+        const N: usize = 64;
+        const DIM: usize = 8;
+        let (_fsl, store) = l2_store(N, DIM);
+        let built = Vamana::index_vectors(&store, DiskannBuildParams::default()).unwrap();
+        let batch = built.to_batch().unwrap();
+
+        let mut ids = batch
+            .column(0)
+            .as_primitive::<UInt32Type>()
+            .values()
+            .to_vec();
+        ids[0] = ids.len() as u32;
+        let mut columns = batch.columns().to_vec();
+        columns[0] = Arc::new(UInt32Array::from(ids));
+        let corrupted = RecordBatch::try_new(batch.schema(), columns).unwrap();
+
+        let err = Vamana::load(corrupted).unwrap_err();
+        assert!(matches!(err, Error::Index { .. }));
+        assert!(
+            err.to_string().contains("__vector_id"),
+            "error should mention __vector_id, got {err}"
+        );
+    }
+
+    #[test]
+    fn load_empty_batch_returns_empty_graph() {
+        let empty = Vamana::load(arrow_array::RecordBatch::new_empty(Vamana::schema())).unwrap();
+        assert!(empty.is_empty());
+        let empty_fsl = FixedSizeListArray::try_new_from_values(
+            lance_testing::datagen::generate_random_array(0),
+            8,
+        )
+        .unwrap();
+        let empty_store = FlatFloatStorage::new(empty_fsl, DistanceType::L2);
+        let query: ArrayRef = Arc::new(Float32Array::from(vec![0.0; 8]));
+        let batch = empty
+            .search(
+                query,
+                10,
+                query_params(10),
+                &empty_store,
+                Arc::new(NoFilter),
+                &NoOpMetricsCollector,
+            )
+            .unwrap();
+        assert_eq!(batch.num_rows(), 0);
+        assert_eq!(batch.schema(), *VECTOR_RESULT_SCHEMA);
+    }
+
+    #[test]
+    fn search_rejects_l_search_less_than_k() {
+        use lance_core::Error;
+
+        const N: usize = 32;
+        const DIM: usize = 8;
+        let (fsl, store) = l2_store(N, DIM);
+        let vamana = Vamana::index_vectors(&store, DiskannBuildParams::default()).unwrap();
+        let err = vamana
+            .search(
+                fsl.value(0),
+                10,
+                query_params(4),
+                &store,
+                Arc::new(NoFilter),
+                &NoOpMetricsCollector,
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::Index { .. }));
+        assert!(
+            err.to_string().contains("l_search"),
+            "error should mention l_search, got {err}"
+        );
+    }
+
+    #[test]
+    fn remap_same_len_clones_size_change_unsupported() {
+        use lance_core::Error;
+        use lance_core::utils::row_addr_remap::RowAddrRemap;
+
+        const N: usize = 32;
+        const DIM: usize = 8;
+        let (_fsl, store) = l2_store(N, DIM);
+        let vamana = Vamana::index_vectors(&store, DiskannBuildParams::default()).unwrap();
+        let remapped = vamana.remap(&RowAddrRemap::empty(), &store).unwrap();
+        assert_eq!(remapped.len(), vamana.len());
+        for id in 0..N as u32 {
+            assert_eq!(remapped.neighbors(id), vamana.neighbors(id));
+        }
+
+        let (_small_fsl, small_store) = l2_store(N / 2, DIM);
+        let err = vamana
+            .remap(&RowAddrRemap::empty(), &small_store)
+            .unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }));
+    }
+
+    #[test]
+    fn index_on_full_precision_is_true() {
+        assert!(Vamana::index_on_full_precision());
     }
 }

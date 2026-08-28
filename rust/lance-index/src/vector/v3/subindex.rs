@@ -32,6 +32,12 @@ pub trait IvfSubIndex: Send + Sync + Debug + DeepSizeOf {
     /// Return the schema of the sub index
     fn schema() -> arrow_schema::SchemaRef;
 
+    /// When true, IVF builds the graph on full-precision partition vectors
+    /// even if quantized storage is written for search (scheme B).
+    fn index_on_full_precision() -> bool {
+        false
+    }
+
     /// Search the sub index for nearest neighbors.
     /// # Arguments:
     /// * `query` - The query vector
