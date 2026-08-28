@@ -9,6 +9,7 @@ pub mod prune;
 pub mod search;
 pub mod storage;
 
+pub use builder::Vamana;
 pub use params::{DiskannBuildParams, DiskannQueryParams, DiskannStorageType};
 
 use arrow_schema::{DataType, Field};

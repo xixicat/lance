@@ -50,6 +50,28 @@ impl BorrowingGraph for VamanaGraphBuilder {
     }
 }
 
+/// Vamana adjacency held by [`super::builder::Vamana`].
+///
+/// `Loaded` is added when the graph is deserialized (Task 6).
+pub enum VamanaGraph {
+    /// In-memory graph produced by [`super::builder::build_vamana`].
+    Built(VamanaGraphBuilder),
+}
+
+impl BorrowingGraph for VamanaGraph {
+    fn len(&self) -> usize {
+        match self {
+            Self::Built(graph) => graph.len(),
+        }
+    }
+
+    fn neighbors(&self, key: u32) -> &[u32] {
+        match self {
+            Self::Built(graph) => graph.neighbors(key),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
