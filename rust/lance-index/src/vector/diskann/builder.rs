@@ -141,7 +141,7 @@ impl DeepSizeOf for VamanaCore {
     }
 }
 
-fn new_visited_queue(n: usize) -> Arc<ArrayQueue<VisitedGenerator>> {
+pub(crate) fn new_visited_queue(n: usize) -> Arc<ArrayQueue<VisitedGenerator>> {
     let queue_size = get_num_compute_intensive_cpus().max(1) * 2;
     let queue = Arc::new(ArrayQueue::new(queue_size));
     for _ in 0..queue_size {
@@ -332,6 +332,46 @@ fn find_medoid(storage: &impl VectorStore) -> Result<NodeId> {
     Ok(best_id)
 }
 
+/// Compute dest's neighbor list after adding a reverse edge from `src`.
+///
+/// Returns `None` if the edge is a self-loop or already present. When the
+/// new degree exceeds `max_degree`, the list is robust-pruned back to `r`.
+pub(crate) fn apply_backedge(
+    dest: NodeId,
+    dest_neighbors: &[NodeId],
+    src: NodeId,
+    storage: &impl VectorStore,
+    params: &DiskannBuildParams,
+    kind: PruneKind,
+    scratch: &mut PruneScratch,
+) -> Result<Option<Vec<NodeId>>> {
+    if dest == src || dest_neighbors.contains(&src) {
+        return Ok(None);
+    }
+    let mut nbrs = dest_neighbors.to_vec();
+    nbrs.push(src);
+    if nbrs.len() > params.max_degree() {
+        let dist_calc = storage.dist_calculator_from_id(dest);
+        let mut pool: Vec<OrderedNode> = nbrs
+            .iter()
+            .map(|&nid| OrderedNode::new(nid, dist_calc.distance(nid).into()))
+            .collect();
+        let pruned = robust_prune(
+            storage,
+            dest,
+            &mut pool,
+            params.r,
+            params.alpha,
+            params.max_occlusion_size,
+            kind,
+            scratch,
+        )?;
+        Ok(Some(pruned))
+    } else {
+        Ok(Some(nbrs))
+    }
+}
+
 fn add_backedges(
     graph: &mut VamanaGraphBuilder,
     storage: &impl VectorStore,
@@ -341,36 +381,20 @@ fn add_backedges(
     kind: PruneKind,
     scratch: &mut PruneScratch,
 ) -> Result<()> {
-    let max_degree = params.max_degree();
     for &dest in dests.iter().take(params.max_backedges) {
-        if dest == src {
+        let Some(new_nbrs) = apply_backedge(
+            dest,
+            graph.neighbors(dest),
+            src,
+            storage,
+            params,
+            kind,
+            scratch,
+        )?
+        else {
             continue;
-        }
-        if graph.neighbors(dest).contains(&src) {
-            continue;
-        }
-        let mut nbrs = graph.neighbors(dest).to_vec();
-        nbrs.push(src);
-        if nbrs.len() > max_degree {
-            let dist_calc = storage.dist_calculator_from_id(dest);
-            let mut pool: Vec<OrderedNode> = nbrs
-                .iter()
-                .map(|&nid| OrderedNode::new(nid, dist_calc.distance(nid).into()))
-                .collect();
-            let pruned = robust_prune(
-                storage,
-                dest,
-                &mut pool,
-                params.r,
-                params.alpha,
-                params.max_occlusion_size,
-                kind,
-                scratch,
-            )?;
-            graph.set_neighbors(dest, pruned);
-        } else {
-            graph.set_neighbors(dest, nbrs);
-        }
+        };
+        graph.set_neighbors(dest, new_nbrs);
     }
     Ok(())
 }
@@ -464,7 +488,7 @@ impl Vamana {
     }
 }
 
-fn results_to_batch(
+pub(crate) fn results_to_batch(
     results: Vec<OrderedNode>,
     storage: &impl VectorStore,
     k: usize,
