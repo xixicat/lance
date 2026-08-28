@@ -28,7 +28,7 @@ pub enum PruneKind {
 }
 
 impl PruneKind {
-    fn update_occlude_factor(
+    pub(crate) fn update_occlude_factor(
         self,
         distance_ik: f32,
         distance_jk: f32,
@@ -44,7 +44,10 @@ impl PruneKind {
                 }
             }
             Self::Occluding => {
-                if distance_jk < current_alpha * distance_ik {
+                // Lance Dot is 1-dot; DiskANN Occluding expects signed IP (-dot).
+                let ip_ik = distance_ik - 1.0;
+                let ip_jk = distance_jk - 1.0;
+                if ip_jk < current_alpha * ip_ik {
                     current_alpha + OCCLUDING_MASK
                 } else {
                     current_factor
@@ -334,15 +337,38 @@ mod tests {
     }
 
     #[test]
+    fn update_occlude_factor_occluding_converts_lance_dot_to_ip() {
+        // DiskANN3 signed-IP cases; inputs are Lance 1-dot distances (ip = dist - 1).
+        let occluded = PruneKind::Occluding.update_occlude_factor(-2.0, -3.0, 0.0, 1.0);
+        assert!(
+            occluded > 1.0,
+            "ik=-3, jk=-4, alpha=1: jk < alpha*ik in IP space → occluded"
+        );
+
+        let not_occluded = PruneKind::Occluding.update_occlude_factor(-1.0, 0.0, 0.0, 3.0);
+        assert!(
+            not_occluded <= 3.0,
+            "ik=-2, jk=-1, alpha=3: jk >= alpha*ik in IP space → not occluded"
+        );
+
+        // At alpha=2, unconverted 1-dot (0.9 < 1.0) would occlude; signed IP must not.
+        let not_occluded_alpha2 = PruneKind::Occluding.update_occlude_factor(0.5, 0.9, 0.0, 2.0);
+        assert!(
+            not_occluded_alpha2 <= 2.0,
+            "alpha=2 unit-range Lance distances must not invert annealing"
+        );
+    }
+
+    #[test]
     fn robust_prune_dot_occludes_near_duplicate() {
-        // Inner-product geometry: large positive dots so Lance's 1-dot distances
-        // are negative, matching DiskANN3 Occluding (higher similarity occludes).
-        // src [1,0], near-duplicate pair along +x, and a diverse +y vector.
+        // Moderately scaled dot geometry: near-duplicate of the nearest neighbor
+        // must be occluded; diverse vector must survive (unit-ish v3 would be
+        // wrongly occluded because ip(1,3) < ip(src,3) for [1,0] vs [0,1]).
         let values = Float32Array::from(vec![
             1.0, 0.0, // 0 src
-            10.0, 0.0, // 1 nearest
-            9.0, 0.1, // 2 near-duplicate of 1; occluded by Occluding
-            0.0, 10.0, // 3 diverse
+            3.0, 0.0, // 1 nearest
+            2.9, 0.1, // 2 near-duplicate of 1
+            0.0, 5.0, // 3 diverse
         ]);
         let fsl = FixedSizeListArray::try_new_from_values(values, 2).unwrap();
         let storage = FlatFloatStorage::new(fsl, DistanceType::Dot);
