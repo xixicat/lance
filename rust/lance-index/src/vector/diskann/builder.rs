@@ -150,7 +150,7 @@ pub(crate) fn new_visited_queue(n: usize) -> Arc<ArrayQueue<VisitedGenerator>> {
     queue
 }
 
-fn from_parts(
+pub(crate) fn from_parts(
     params: DiskannBuildParams,
     graph: VamanaGraph,
     entry_point: NodeId,

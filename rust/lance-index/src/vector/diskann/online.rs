@@ -17,7 +17,8 @@ use lance_core::{Error, Result};
 use roaring::RoaringBitmap;
 
 use super::NodeId;
-use super::builder::{apply_backedge, new_visited_queue, results_to_batch};
+use super::builder::{Vamana, apply_backedge, from_parts, new_visited_queue, results_to_batch};
+use super::graph::{VamanaGraph, VamanaGraphBuilder};
 use super::params::{DiskannBuildParams, DiskannQueryParams, DiskannStorageType};
 use super::prune::{PruneScratch, prune_kind, robust_prune};
 use super::search::{SearchScratch, vamana_search};
@@ -312,6 +313,109 @@ impl OnlineVamanaBuilder {
             &mut scratch,
         )
     }
+
+    /// Soft-delete an inserted node. Search excludes it from results but still
+    /// expands it for navigation until [`Self::consolidate`].
+    ///
+    /// Errors if `id` has not been inserted. Re-deleting an already-deleted
+    /// inserted id is a no-op.
+    pub fn mark_deleted(&self, id: NodeId) -> Result<()> {
+        let idx = id as usize;
+        if idx >= self.inserted.len() || !self.inserted[idx].load(Ordering::Acquire) {
+            return Err(Error::invalid_input(format!("id ({id}) is not inserted")));
+        }
+        self.deleted
+            .lock()
+            .expect("deleted mutex poisoned")
+            .insert(id);
+        Ok(())
+    }
+
+    /// Repair live adjacency after soft-deletes (DiskANN 2-hop absorb).
+    ///
+    /// For each live node, the candidate pool is its live neighbors union the
+    /// live neighbors of any deleted neighbor. Self-loops and deleted ids are
+    /// dropped; if the pool exceeds `r` it is robust-pruned. Deleted nodes keep
+    /// their existing lists and stay navigable. Does not re-choose the medoid.
+    pub fn consolidate(&self, storage: &impl VectorStore) -> Result<()> {
+        let kind = prune_kind(storage.distance_type())?;
+        let deleted = self.deleted.lock().expect("deleted mutex poisoned").clone();
+
+        let snapshots: Vec<Arc<Vec<NodeId>>> =
+            self.nodes.iter().map(|n| n.neighbors.load_full()).collect();
+        let mut prune_scratch = PruneScratch::new();
+
+        for (idx, node) in self.nodes.iter().enumerate() {
+            let id = idx as u32;
+            if !self.inserted[idx].load(Ordering::Acquire) || deleted.contains(id) {
+                continue;
+            }
+
+            let mut pool = Vec::with_capacity(snapshots[idx].len());
+            let mut seen = RoaringBitmap::new();
+            for &nbr in snapshots[idx].iter() {
+                if deleted.contains(nbr) {
+                    let hop = snapshots
+                        .get(nbr as usize)
+                        .map(|a| a.as_slice())
+                        .unwrap_or(&[]);
+                    for &two_hop in hop {
+                        if two_hop != id
+                            && !deleted.contains(two_hop)
+                            && self.is_inserted(two_hop)
+                            && seen.insert(two_hop)
+                        {
+                            pool.push(two_hop);
+                        }
+                    }
+                } else if nbr != id && self.is_inserted(nbr) && seen.insert(nbr) {
+                    pool.push(nbr);
+                }
+            }
+
+            let new_nbrs = if pool.len() > self.params.r {
+                let dist_calc = storage.dist_calculator_from_id(id);
+                let mut cands: Vec<OrderedNode> = pool
+                    .iter()
+                    .map(|&nid| OrderedNode::new(nid, dist_calc.distance(nid).into()))
+                    .collect();
+                robust_prune(
+                    storage,
+                    id,
+                    &mut cands,
+                    self.params.r,
+                    self.params.alpha,
+                    self.params.max_occlusion_size,
+                    kind,
+                    &mut prune_scratch,
+                )?
+            } else {
+                pool
+            };
+            let ranked = ranked_neighbors(storage, id, &new_nbrs);
+            node.publish(new_nbrs, ranked);
+        }
+        Ok(())
+    }
+
+    fn is_inserted(&self, id: NodeId) -> bool {
+        let idx = id as usize;
+        idx < self.inserted.len() && self.inserted[idx].load(Ordering::Acquire)
+    }
+
+    /// Freeze published adjacency and the deleted bitmap into an immutable [`Vamana`].
+    pub fn finalize(self) -> Vamana {
+        let n = self.nodes.len();
+        let mut graph = VamanaGraphBuilder::with_capacity(n);
+        let entry_point = self.entry_point.load(Ordering::Acquire);
+        graph.entry_point = entry_point;
+        for (idx, node) in self.nodes.iter().enumerate() {
+            let nbrs = (*node.neighbors.load_full()).clone();
+            graph.set_neighbors(idx as NodeId, nbrs);
+        }
+        let deleted = self.deleted.lock().expect("deleted mutex poisoned").clone();
+        from_parts(self.params, VamanaGraph::Built(graph), entry_point, deleted)
+    }
 }
 
 fn ranked_neighbors(storage: &impl VectorStore, src: NodeId, nbrs: &[NodeId]) -> Vec<OrderedNode> {
@@ -535,6 +639,229 @@ mod tests {
         assert!(
             mean_recall >= 0.5,
             "mean recall {mean_recall} below 0.5 (k={K}, l_search={L_SEARCH}, nq={NQ})"
+        );
+    }
+
+    fn brute_force_topk_excluding(
+        store: &FlatFloatStorage,
+        query: ArrayRef,
+        k: usize,
+        deleted: &HashSet<u32>,
+    ) -> Vec<u64> {
+        let dist_calc = store.dist_calculator(query, 0.0);
+        let mut all: Vec<(f32, u32)> = (0..store.len() as u32)
+            .filter(|id| !deleted.contains(id))
+            .map(|id| (dist_calc.distance(id), id))
+            .collect();
+        all.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        all.into_iter()
+            .take(k)
+            .map(|(_, id)| store.row_id(id))
+            .collect()
+    }
+
+    fn insert_all(builder: &OnlineVamanaBuilder, store: &FlatFloatStorage) {
+        for i in 0..store.len() {
+            builder.insert(i as u32, store).unwrap();
+        }
+    }
+
+    #[test]
+    fn mark_deleted_uninserted_is_invalid_input() {
+        const N: usize = 8;
+        const DIM: usize = 8;
+        let (_fsl, store) = l2_store(N, DIM);
+        let builder = OnlineVamanaBuilder::with_capacity(N, DiskannBuildParams::default()).unwrap();
+        builder.insert(0, &store).unwrap();
+
+        let err = builder.mark_deleted(1).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }));
+        assert!(
+            err.to_string().contains("id") || err.to_string().contains("inserted"),
+            "error should mention uninserted id, got {err}"
+        );
+
+        builder.mark_deleted(0).unwrap();
+        builder.mark_deleted(0).unwrap(); // idempotent re-delete
+    }
+
+    #[test]
+    fn search_excludes_deleted_gt_point_and_keeps_recall() {
+        const N: usize = 256;
+        const DIM: usize = 16;
+        const NQ: usize = 20;
+        const K: usize = 10;
+        const L_SEARCH: usize = 64;
+        let (fsl, store) = l2_store(N, DIM);
+        let builder = OnlineVamanaBuilder::with_capacity(N, DiskannBuildParams::default()).unwrap();
+        insert_all(&builder, &store);
+
+        let query0 = fsl.value(0);
+        let gt0 = brute_force_topk(&store, query0.clone(), K);
+        let deleted_row = gt0[0];
+        let deleted_id = deleted_row as u32;
+        builder.mark_deleted(deleted_id).unwrap();
+        let deleted: HashSet<u32> = HashSet::from([deleted_id]);
+
+        let hits0 = search_row_ids(&builder, &store, query0, K, L_SEARCH);
+        assert!(
+            !hits0.contains(&deleted_row),
+            "search must not return deleted row id {deleted_row}, got {hits0:?}"
+        );
+
+        let mut recall_sum = 0.0f32;
+        for q in 0..NQ {
+            let query = fsl.value(q);
+            let truth: HashSet<u64> =
+                brute_force_topk_excluding(&store, query.clone(), K, &deleted)
+                    .into_iter()
+                    .collect();
+            let hits = search_row_ids(&builder, &store, query, K, L_SEARCH)
+                .into_iter()
+                .filter(|id| truth.contains(id))
+                .count();
+            recall_sum += hits as f32 / K as f32;
+        }
+        let mean_recall = recall_sum / NQ as f32;
+        assert!(
+            mean_recall >= 0.5,
+            "mean recall among live ids {mean_recall} below 0.5 (k={K}, l_search={L_SEARCH}, nq={NQ})"
+        );
+    }
+
+    #[test]
+    fn consolidate_drops_deleted_from_live_adjacency() {
+        const N: usize = 64;
+        const DIM: usize = 8;
+        const R: usize = 8;
+        let (_fsl, store) = l2_store(N, DIM);
+        let params = DiskannBuildParams::default().with_r(R);
+        let max_degree = params.max_degree();
+        let builder = OnlineVamanaBuilder::with_capacity(N, params).unwrap();
+        insert_all(&builder, &store);
+
+        let mut to_delete: HashSet<u32> = HashSet::new();
+        for id in 0..N as u32 {
+            for &nbr in builder.nodes[id as usize].neighbors.load_full().iter() {
+                if nbr
+                    != builder
+                        .entry_point
+                        .load(std::sync::atomic::Ordering::Acquire)
+                    && to_delete.len() < 8
+                {
+                    to_delete.insert(nbr);
+                }
+            }
+        }
+        assert!(
+            !to_delete.is_empty(),
+            "expected at least one neighbor to delete"
+        );
+        for &id in &to_delete {
+            builder.mark_deleted(id).unwrap();
+        }
+        builder.consolidate(&store).unwrap();
+
+        for id in 0..N as u32 {
+            if to_delete.contains(&id) {
+                continue;
+            }
+            let nbrs = builder.nodes[id as usize].neighbors.load_full();
+            for &nbr in nbrs.iter() {
+                assert!(
+                    !to_delete.contains(&nbr),
+                    "live node {id} still has deleted neighbor {nbr} after consolidate"
+                );
+            }
+            assert!(
+                nbrs.len() <= max_degree,
+                "node {id} out-degree {} exceeds max_degree {max_degree}",
+                nbrs.len()
+            );
+        }
+    }
+
+    #[test]
+    fn finalize_to_batch_load_search_honors_deleted() {
+        use crate::vector::v3::subindex::IvfSubIndex;
+
+        const N: usize = 64;
+        const DIM: usize = 16;
+        const K: usize = 10;
+        const L_SEARCH: usize = 64;
+        let (fsl, store) = l2_store(N, DIM);
+        let builder = OnlineVamanaBuilder::with_capacity(N, DiskannBuildParams::default()).unwrap();
+        insert_all(&builder, &store);
+
+        let query = fsl.value(0);
+        let gt = brute_force_topk(&store, query.clone(), K);
+        let deleted_row = gt[0];
+        builder.mark_deleted(deleted_row as u32).unwrap();
+
+        let vamana = builder.finalize();
+        assert!(vamana.deleted().contains(deleted_row as u32));
+
+        let loaded =
+            crate::vector::diskann::builder::Vamana::load(vamana.to_batch().unwrap()).unwrap();
+        assert!(loaded.deleted().contains(deleted_row as u32));
+
+        let hits = search_row_ids_vamana(&loaded, &store, query, K, L_SEARCH);
+        assert!(
+            !hits.contains(&deleted_row),
+            "loaded search must not return deleted row id {deleted_row}, got {hits:?}"
+        );
+        assert!(!hits.is_empty(), "loaded search should return other ids");
+    }
+
+    fn search_row_ids_vamana(
+        vamana: &crate::vector::diskann::builder::Vamana,
+        store: &FlatFloatStorage,
+        query: ArrayRef,
+        k: usize,
+        l_search: usize,
+    ) -> Vec<u64> {
+        use crate::vector::v3::subindex::IvfSubIndex;
+
+        let batch = vamana
+            .search(
+                query,
+                k,
+                query_params(l_search),
+                store,
+                Arc::new(NoFilter),
+                &NoOpMetricsCollector,
+            )
+            .unwrap();
+        batch[ROW_ID].as_primitive::<UInt64Type>().values().to_vec()
+    }
+
+    #[test]
+    fn deleted_entry_point_search_returns_other_ids() {
+        const N: usize = 64;
+        const DIM: usize = 8;
+        const K: usize = 10;
+        const L_SEARCH: usize = 64;
+        let (fsl, store) = l2_store(N, DIM);
+        let builder = OnlineVamanaBuilder::with_capacity(N, DiskannBuildParams::default()).unwrap();
+        insert_all(&builder, &store);
+
+        let entry = builder
+            .entry_point
+            .load(std::sync::atomic::Ordering::Acquire);
+        builder.mark_deleted(entry).unwrap();
+
+        let hits = search_row_ids(&builder, &store, fsl.value(1), K, L_SEARCH);
+        assert!(
+            !hits.contains(&u64::from(entry)),
+            "deleted entry_point {entry} must not appear in results, got {hits:?}"
+        );
+        assert!(
+            !hits.is_empty(),
+            "search starting at deleted entry_point {entry} must still return other ids"
+        );
+        assert!(
+            hits.iter().all(|&id| id != u64::from(entry)),
+            "results must be other (live) ids, got {hits:?}"
         );
     }
 }
