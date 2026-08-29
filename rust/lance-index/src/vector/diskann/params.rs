@@ -58,6 +58,52 @@ impl Default for DiskannBuildParams {
     }
 }
 
+impl From<&DiskannBuildParams> for crate::pb::DiskannParameters {
+    fn from(params: &DiskannBuildParams) -> Self {
+        Self {
+            r: params.r as u32,
+            l_build: params.l_build as u32,
+            alpha: params.alpha,
+            max_backedges: params.max_backedges as u32,
+            num_iterations: params.num_iterations as u32,
+            use_medoid: params.use_medoid,
+            max_occlusion_size: params.max_occlusion_size as u32,
+            prefetch_distance: params.prefetch_distance.map(|d| d as u32),
+            storage: match params.storage {
+                DiskannStorageType::Memory => "memory".to_string(),
+                DiskannStorageType::Disk => "disk".to_string(),
+            },
+        }
+    }
+}
+
+impl TryFrom<crate::pb::DiskannParameters> for DiskannBuildParams {
+    type Error = Error;
+
+    fn try_from(proto: crate::pb::DiskannParameters) -> Result<Self> {
+        let storage = match proto.storage.as_str() {
+            "memory" => DiskannStorageType::Memory,
+            "disk" => DiskannStorageType::Disk,
+            other => {
+                return Err(Error::invalid_input(format!(
+                    "unknown diskann storage {other:?}, expected \"memory\" or \"disk\""
+                )));
+            }
+        };
+        Ok(Self {
+            r: proto.r as usize,
+            l_build: proto.l_build as usize,
+            alpha: proto.alpha,
+            max_backedges: proto.max_backedges as usize,
+            num_iterations: proto.num_iterations as usize,
+            use_medoid: proto.use_medoid,
+            max_occlusion_size: proto.max_occlusion_size as usize,
+            prefetch_distance: proto.prefetch_distance.map(|d| d as usize),
+            storage,
+        })
+    }
+}
+
 impl DiskannBuildParams {
     /// Set the target out-degree `r`. If `max_backedges` still equals the previous
     /// `r`, it is updated to match the new value.

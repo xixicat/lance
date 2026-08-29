@@ -49,6 +49,8 @@ struct VectorDetailsJson {
     #[serde(skip_serializing_if = "Option::is_none")]
     hnsw: Option<HnswDetailsJson>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    diskann: Option<DiskannDetailsJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     compression: Option<CompressionDetailsJson>,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     runtime_hints: HashMap<String, String>,
@@ -60,6 +62,20 @@ struct HnswDetailsJson {
     construction_ef: u32,
     #[serde(skip_serializing_if = "is_zero")]
     max_level: u32,
+}
+
+#[derive(Serialize)]
+struct DiskannDetailsJson {
+    r: u32,
+    l_build: u32,
+    alpha: f32,
+    max_backedges: u32,
+    num_iterations: u32,
+    use_medoid: bool,
+    max_occlusion_size: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prefetch_distance: Option<u32>,
+    storage: String,
 }
 
 fn is_zero(v: &u32) -> bool {
@@ -160,6 +176,7 @@ pub fn vector_index_details(params: &VectorIndexParams) -> prost_types::Any {
         metric_type: metric_type.into(),
         target_partition_size,
         hnsw_index_config,
+        diskann_index_config: None,
         compression,
         runtime_hints,
     };
@@ -423,6 +440,8 @@ pub fn derive_vector_index_type(details: &prost_types::Any) -> String {
     let mut index_type = "IVF_".to_string();
     if d.hnsw_index_config.is_some() {
         index_type.push_str("HNSW_");
+    } else if d.diskann_index_config.is_some() {
+        index_type.push_str("DISKANN_");
     }
     match d.compression {
         None | Some(Compression::Flat(_)) => index_type.push_str("FLAT"),
@@ -457,6 +476,18 @@ pub fn vector_details_as_json(details: &prost_types::Any) -> Result<String> {
         max_level: h.max_level,
     });
 
+    let diskann = d.diskann_index_config.map(|p| DiskannDetailsJson {
+        r: p.r,
+        l_build: p.l_build,
+        alpha: p.alpha,
+        max_backedges: p.max_backedges,
+        num_iterations: p.num_iterations,
+        use_medoid: p.use_medoid,
+        max_occlusion_size: p.max_occlusion_size,
+        prefetch_distance: p.prefetch_distance,
+        storage: p.storage,
+    });
+
     let compression = d.compression.and_then(|c| match c {
         Compression::Flat(_) => None,
         Compression::Pq(pq) => Some(CompressionDetailsJson::Pq {
@@ -486,6 +517,7 @@ pub fn vector_details_as_json(details: &prost_types::Any) -> Result<String> {
             None
         },
         hnsw,
+        diskann,
         compression,
         runtime_hints: d.runtime_hints,
     };
@@ -556,6 +588,7 @@ fn convert_legacy_proto_to_details(proto: &pb::Index) -> Result<prost_types::Any
         metric_type: metric_type.into(),
         target_partition_size: 0,
         hnsw_index_config: None,
+        diskann_index_config: None,
         compression,
         runtime_hints: Default::default(),
     };
@@ -696,6 +729,7 @@ async fn convert_v3_metadata_to_details(
         metric_type: metric_type.into(),
         target_partition_size: 0,
         hnsw_index_config,
+        diskann_index_config: None,
         compression,
         runtime_hints: Default::default(),
     };
@@ -745,6 +779,7 @@ mod tests {
             metric_type: metric.into(),
             target_partition_size: 0,
             hnsw_index_config: hnsw,
+            diskann_index_config: None,
             compression,
             runtime_hints: Default::default(),
         };
@@ -894,6 +929,7 @@ mod tests {
                 metric_type: VectorMetricType::L2.into(),
                 target_partition_size: 5000,
                 hnsw_index_config: None,
+                diskann_index_config: None,
                 compression: None,
                 runtime_hints: Default::default(),
             };
@@ -1437,6 +1473,100 @@ mod tests {
                 assert_eq!(sq.num_bits, 8);
             }
         }
+    }
+
+    #[test]
+    fn test_diskann_params_details_roundtrip() {
+        use lance_index::pb::DiskannParameters;
+        use lance_index::vector::diskann::DiskannBuildParams;
+
+        let params = DiskannBuildParams::default();
+        let proto = DiskannParameters::from(&params);
+        let details = VectorIndexDetails {
+            metric_type: VectorMetricType::L2.into(),
+            target_partition_size: 0,
+            hnsw_index_config: None,
+            diskann_index_config: Some(proto),
+            compression: Some(Compression::Rq(RabitQuantization {
+                num_bits: 1,
+                rotation_type: 0,
+            })),
+            runtime_hints: Default::default(),
+        };
+        let any = prost_types::Any::from_msg(&details).unwrap();
+
+        let json = vector_details_as_json(&any).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["diskann"]["r"].as_u64(), Some(params.r as u64));
+        assert_eq!(
+            parsed["diskann"]["l_build"].as_u64(),
+            Some(params.l_build as u64)
+        );
+        assert!((parsed["diskann"]["alpha"].as_f64().unwrap() - params.alpha as f64).abs() < 1e-5);
+
+        let decoded = any.to_msg::<VectorIndexDetails>().unwrap();
+        let restored = DiskannBuildParams::try_from(decoded.diskann_index_config.unwrap()).unwrap();
+        assert_eq!(restored.r, params.r);
+        assert_eq!(restored.l_build, params.l_build);
+        assert_eq!(restored.alpha, params.alpha);
+
+        assert_eq!(derive_vector_index_type(&any), "IVF_DISKANN_RQ");
+    }
+
+    #[rstest::rstest]
+    #[case::memory(lance_index::vector::diskann::DiskannStorageType::Memory, "memory")]
+    #[case::disk(lance_index::vector::diskann::DiskannStorageType::Disk, "disk")]
+    fn test_diskann_storage_roundtrip(
+        #[case] storage: lance_index::vector::diskann::DiskannStorageType,
+        #[case] expected: &str,
+    ) {
+        use lance_index::pb::DiskannParameters;
+        use lance_index::vector::diskann::DiskannBuildParams;
+
+        let params = DiskannBuildParams::default().with_storage(storage);
+        let proto = DiskannParameters::from(&params);
+        assert_eq!(proto.storage, expected);
+        let restored = DiskannBuildParams::try_from(proto).unwrap();
+        assert_eq!(restored.storage, storage);
+    }
+
+    #[test]
+    fn test_diskann_prefetch_distance_presence() {
+        use lance_index::pb::DiskannParameters;
+        use lance_index::vector::diskann::DiskannBuildParams;
+
+        let with = DiskannBuildParams::default().with_prefetch_distance(Some(4));
+        let proto = DiskannParameters::from(&with);
+        assert_eq!(proto.prefetch_distance, Some(4));
+        let restored = DiskannBuildParams::try_from(proto).unwrap();
+        assert_eq!(restored.prefetch_distance, Some(4));
+
+        let without = DiskannBuildParams::default().with_prefetch_distance(None);
+        let proto = DiskannParameters::from(&without);
+        assert_eq!(proto.prefetch_distance, None);
+        let restored = DiskannBuildParams::try_from(proto).unwrap();
+        assert_eq!(restored.prefetch_distance, None);
+    }
+
+    #[test]
+    fn test_diskann_unknown_storage_is_invalid_input() {
+        use lance_index::pb::DiskannParameters;
+        use lance_index::vector::diskann::DiskannBuildParams;
+
+        let proto = DiskannParameters {
+            r: 32,
+            l_build: 100,
+            alpha: 1.2,
+            max_backedges: 32,
+            num_iterations: 1,
+            use_medoid: true,
+            max_occlusion_size: 750,
+            prefetch_distance: Some(2),
+            storage: "tape".to_string(),
+        };
+        let err = DiskannBuildParams::try_from(proto).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }));
+        assert!(err.to_string().contains("storage"));
     }
 
     #[test]

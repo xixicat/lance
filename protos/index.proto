@@ -225,6 +225,25 @@ message VectorIndexDetails {
   // Keys use reverse-DNS namespacing (e.g., "lance.ivf.max_iters", "lancedb.accelerator").
   // Unrecognized keys must be silently ignored by all runtimes.
   map<string, string> runtime_hints = 9;
+
+  // Optional DiskANN / Vamana graph configuration. If set, the index has a DiskANN layer.
+  optional DiskannParameters diskann_index_config = 10;
+}
+
+// DiskANN / Vamana graph parameters, used as an optional configuration for IVF indexes.
+message DiskannParameters {
+  uint32 r = 1;
+  uint32 l_build = 2;
+  float alpha = 3;
+  uint32 max_backedges = 4;
+  uint32 num_iterations = 5;
+  bool use_medoid = 6;
+  uint32 max_occlusion_size = 7;
+  // Present: prefetch this many vectors ahead while building the graph.
+  // Absent: no prefetch during build.
+  optional uint32 prefetch_distance = 8;
+  // Physical graph storage layout: "memory" or "disk". Disk is still NotSupported at build.
+  string storage = 9; // "memory" | "disk"; disk still NotSupported at build
 }
 
 // Hierarchical Navigable Small World (HNSW) parameters, used as an optional configuration for IVF indexes.
