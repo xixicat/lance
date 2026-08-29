@@ -30,8 +30,8 @@ use lance_index::scalar::{
     BuiltinIndexType, FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams,
 };
 use lance_index::vector::{
-    bq::RQBuildParams, hnsw::builder::HnswBuildParams, ivf::IvfBuildParams, pq::PQBuildParams,
-    sq::builder::SQBuildParams,
+    bq::RQBuildParams, diskann::DiskannBuildParams, hnsw::builder::HnswBuildParams,
+    ivf::IvfBuildParams, pq::PQBuildParams, sq::builder::SQBuildParams,
 };
 use lance_index::{IndexType, is_system_index};
 use lance_io::object_store::throttle::is_throttle_error;
@@ -2370,6 +2370,15 @@ impl DirectoryNamespace {
                 params: VectorIndexParams::with_ivf_rq_params(
                     Self::parse_metric_type(request.distance_type.as_deref())?,
                     IvfBuildParams::default(),
+                    RQBuildParams::default(),
+                ),
+            },
+            IndexType::IvfDiskannRq => DirectoryIndexParams::Vector {
+                index_type,
+                params: VectorIndexParams::with_ivf_diskann_rq_params(
+                    Self::parse_metric_type(request.distance_type.as_deref())?,
+                    IvfBuildParams::default(),
+                    DiskannBuildParams::default(),
                     RQBuildParams::default(),
                 ),
             },
@@ -6095,6 +6104,25 @@ mod tests {
         // An FtsQuery with no variant set is rejected rather than silently ignored.
         let empty = lance_namespace::models::FtsQuery::new();
         assert!(build_engine_fts_query(&empty).is_err());
+    }
+
+    #[test]
+    fn test_build_index_params_ivf_diskann_rq() {
+        use lance_namespace::models::CreateTableIndexRequest;
+
+        let request =
+            CreateTableIndexRequest::new("vector".to_string(), "IVF_DISKANN_RQ".to_string());
+        let params = DirectoryNamespace::build_index_params(&request).unwrap();
+        match params {
+            DirectoryIndexParams::Vector {
+                index_type,
+                params: vector_params,
+            } => {
+                assert_eq!(index_type, IndexType::IvfDiskannRq);
+                assert_eq!(vector_params.index_type(), IndexType::IvfDiskannRq);
+            }
+            other => panic!("expected Vector params, got {:?}", other.index_type()),
+        }
     }
     use lance::dataset::Dataset;
     use lance::index::DatasetIndexExt;

@@ -3740,6 +3740,7 @@ class LanceDataset(pa.dataset.Dataset):
             "IVF_HNSW_PQ",
             "IVF_HNSW_SQ",
             "IVF_RQ",
+            "IVF_DISKANN_RQ",
         ]
         if index_type not in valid_index_types:
             raise NotImplementedError(
@@ -4065,7 +4066,8 @@ class LanceDataset(pa.dataset.Dataset):
             The column to be indexed.
         index_type : str
             The type of the index.
-            ``"IVF_PQ, IVF_HNSW_PQ and IVF_HNSW_SQ"`` are supported now.
+            ``"IVF_PQ"``, ``"IVF_HNSW_PQ"``, ``"IVF_HNSW_SQ"``, ``"IVF_RQ"``,
+            and ``"IVF_DISKANN_RQ"`` are among the supported types.
         name : str, optional
             The index name. If not provided, it will be generated from the
             column name.
@@ -4192,6 +4194,28 @@ class LanceDataset(pa.dataset.Dataset):
 
             - num_bits
                 The number of bits for RQ (Rabit Quantization). Default is 1.
+
+        Optional parameters for `IVF_DISKANN_RQ`:
+
+            - num_bits
+                The number of bits for RQ (Rabit Quantization). Default is 1.
+            - diskann
+                Dict or object of Vamana / DiskANN graph build parameters.
+                Unknown keys raise ``ValueError``. Supported keys:
+
+                - r: target out-degree after pruning. Default 32.
+                - l_build: candidate list size during graph construction. Default 100.
+                - alpha: robust-prune alpha (>= 1.0). Default 1.2.
+                - max_backedges: max reverse edges per insertion. Default equals ``r``.
+                - num_iterations: full-graph build passes. Default 1.
+                - use_medoid: pick medoid as the entry point. Default True.
+                - max_occlusion_size: occlusion candidate cap. Default 750.
+                - prefetch_distance: optional prefetch distance during build.
+                - storage: ``"memory"`` or ``"disk"``. Default ``"memory"``.
+
+                Search candidate size ``l_search`` is taken from the existing
+                nearest ``ef`` parameter (default ``k + k/2``). Hamming distance
+                and UInt8 (binary) vectors are not supported.
 
         Optional parameters for `IVF_HNSW_*`:
             max_level
