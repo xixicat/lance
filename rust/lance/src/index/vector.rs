@@ -943,6 +943,12 @@ pub(crate) async fn build_distributed_vector_index(
             return Ok((segment_uuid, summary.files));
         }
 
+        IndexType::IvfDiskannRq => {
+            return Err(Error::not_supported(
+                "IVF_DISKANN_RQ build not wired".to_string(),
+            ));
+        }
+
         _ => {
             return Err(Error::index(format!(
                 "Build Distributed Vector Index: invalid index type: {:?}",
@@ -1173,6 +1179,9 @@ async fn build_vector_index_impl(
                 .await?;
             Ok(summary.files)
         }
+        IndexType::IvfDiskannRq => Err(Error::not_supported(
+            "IVF_DISKANN_RQ build not wired".to_string(),
+        )),
         IndexType::IvfHnswFlat => {
             let StageParams::Hnsw(hnsw_params) = &stages[1] else {
                 return Err(Error::index(format!(

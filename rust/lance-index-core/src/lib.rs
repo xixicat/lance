@@ -79,6 +79,7 @@ pub enum IndexType {
     IvfHnswPq = 105,
     IvfHnswFlat = 106,
     IvfRq = 107,
+    IvfDiskannRq = 108,
 }
 
 impl std::fmt::Display for IndexType {
@@ -102,6 +103,7 @@ impl std::fmt::Display for IndexType {
             Self::IvfHnswPq => write!(f, "IVF_HNSW_PQ"),
             Self::IvfHnswFlat => write!(f, "IVF_HNSW_FLAT"),
             Self::IvfRq => write!(f, "IVF_RQ"),
+            Self::IvfDiskannRq => write!(f, "IVF_DISKANN_RQ"),
         }
     }
 }
@@ -131,6 +133,7 @@ impl TryFrom<i32> for IndexType {
             v if v == Self::IvfHnswPq as i32 => Ok(Self::IvfHnswPq),
             v if v == Self::IvfHnswFlat as i32 => Ok(Self::IvfHnswFlat),
             v if v == Self::IvfRq as i32 => Ok(Self::IvfRq),
+            v if v == Self::IvfDiskannRq as i32 => Ok(Self::IvfDiskannRq),
             _ => Err(Error::invalid_input_source(
                 format!("the input value {} is not a valid IndexType", value).into(),
             )),
@@ -157,6 +160,7 @@ impl TryFrom<&str> for IndexType {
             "IVF_SQ" => Ok(Self::IvfSq),
             "IVF_PQ" => Ok(Self::IvfPq),
             "IVF_RQ" => Ok(Self::IvfRq),
+            "IVF_DISKANN_RQ" => Ok(Self::IvfDiskannRq),
             "IVF_HNSW_FLAT" => Ok(Self::IvfHnswFlat),
             "IVF_HNSW_SQ" => Ok(Self::IvfHnswSq),
             "IVF_HNSW_PQ" => Ok(Self::IvfHnswPq),
@@ -198,6 +202,7 @@ impl IndexType {
                 | Self::IvfFlat
                 | Self::IvfSq
                 | Self::IvfRq
+                | Self::IvfDiskannRq
         )
     }
 
@@ -239,6 +244,7 @@ impl IndexType {
             | Self::IvfHnswPq
             | Self::IvfHnswFlat => 1,
             Self::IvfRq => 2,
+            Self::IvfDiskannRq => 3,
         }
     }
 
@@ -258,6 +264,7 @@ impl IndexType {
             Self::IvfHnswFlat => 1 << 20,
             Self::IvfHnswSq => 1 << 20,
             Self::IvfHnswPq => 1 << 20,
+            Self::IvfDiskannRq => 1 << 20,
             _ => 8192,
         }
     }
@@ -273,6 +280,7 @@ impl IndexType {
             Self::IvfHnswPq,
             Self::IvfHnswFlat,
             Self::IvfRq,
+            Self::IvfDiskannRq,
         ]
         .into_iter()
         .map(|index_type| index_type.version() as u32)

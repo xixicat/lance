@@ -2251,6 +2251,7 @@ impl DirectoryNamespace {
             "IVF_FLAT" => Ok(IndexType::IvfFlat),
             "IVF_SQ" => Ok(IndexType::IvfSq),
             "IVF_RQ" => Ok(IndexType::IvfRq),
+            "IVF_DISKANN_RQ" => Ok(IndexType::IvfDiskannRq),
             "IVF_HNSW_FLAT" => Ok(IndexType::IvfHnswFlat),
             "IVF_HNSW_SQ" => Ok(IndexType::IvfHnswSq),
             "IVF_HNSW_PQ" => Ok(IndexType::IvfHnswPq),
