@@ -1268,8 +1268,10 @@ def test_create_ivf_diskann_rq_rejects_uint8_hamming():
         )
 
 
-def test_ivf_diskann_rq_append_delta():
-    ds = lance.write_dataset(create_table(nvec=256, ndim=16), "memory://")
+def test_ivf_diskann_rq_append_delta(tmp_path):
+    ds = lance.write_dataset(
+        create_table(nvec=256, ndim=16), tmp_path / "indexed.lance"
+    )
     ds = ds.create_index(
         "vector",
         index_type="IVF_DISKANN_RQ",
@@ -1277,6 +1279,10 @@ def test_ivf_diskann_rq_append_delta():
         num_bits=1,
         diskann={"r": 16, "l_build": 50},
     )
+    assert ds.describe_indices()[0].field_names == ["vector"]
+    stats = ds.stats.index_stats("vector_idx")
+    assert stats["num_indices"] == 1
+
     extra = create_table(nvec=64, ndim=16)
     ds = lance.write_dataset(extra, ds.uri, mode="append")
     ds.optimize.optimize_indices(num_indices_to_merge=0)
