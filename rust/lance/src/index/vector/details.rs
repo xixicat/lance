@@ -27,6 +27,7 @@ use lance_table::format::IndexMetadata;
 use serde::Serialize;
 
 use lance_index::vector::bq::{RQBuildParams, RQRotationType};
+use lance_index::vector::diskann::DiskannBuildParams;
 use lance_index::vector::hnsw::builder::HnswBuildParams;
 use lance_index::vector::ivf::IvfBuildParams;
 use lance_index::vector::pq::PQBuildParams;
@@ -109,6 +110,7 @@ pub fn vector_index_details(params: &VectorIndexParams) -> prost_types::Any {
 
     let mut target_partition_size = 0u64;
     let mut hnsw_index_config = None;
+    let mut diskann_index_config = None;
     let mut compression = None;
     let mut runtime_hints: HashMap<String, String> = params.runtime_hints.clone();
 
@@ -139,6 +141,9 @@ pub fn vector_index_details(params: &VectorIndexParams) -> prost_types::Any {
                     None => "none".to_string(),
                 };
                 runtime_hints.insert("lance.hnsw.prefetch_distance".to_string(), val);
+            }
+            StageParams::Diskann(diskann) => {
+                diskann_index_config = Some(diskann.into());
             }
             StageParams::PQ(pq) => {
                 compression = Some(Compression::Pq(pq.into()));
@@ -176,7 +181,7 @@ pub fn vector_index_details(params: &VectorIndexParams) -> prost_types::Any {
         metric_type: metric_type.into(),
         target_partition_size,
         hnsw_index_config,
-        diskann_index_config: None,
+        diskann_index_config,
         compression,
         runtime_hints,
     };
@@ -230,6 +235,7 @@ pub fn apply_runtime_hints(hints: &HashMap<String, String>, params: &mut VectorI
                     };
                 }
             }
+            StageParams::Diskann(_) => {}
             StageParams::PQ(pq) => {
                 if let Some(v) = parse(hints, "lance.pq.max_iters") {
                     pq.max_iters = v;
@@ -278,8 +284,12 @@ pub fn vector_params_from_details(details: &prost_types::Any) -> Option<VectorIn
         ..Default::default()
     });
 
-    let mut params = match (hnsw, d.compression) {
-        (None, Some(Compression::Pq(pq))) => VectorIndexParams::with_ivf_pq_params(
+    let diskann = d
+        .diskann_index_config
+        .and_then(|p| DiskannBuildParams::try_from(p).ok());
+
+    let mut params = match (hnsw, diskann, d.compression) {
+        (None, None, Some(Compression::Pq(pq))) => VectorIndexParams::with_ivf_pq_params(
             metric,
             ivf,
             PQBuildParams {
@@ -288,7 +298,7 @@ pub fn vector_params_from_details(details: &prost_types::Any) -> Option<VectorIn
                 ..Default::default()
             },
         ),
-        (None, Some(Compression::Sq(sq))) => VectorIndexParams::with_ivf_sq_params(
+        (None, None, Some(Compression::Sq(sq))) => VectorIndexParams::with_ivf_sq_params(
             metric,
             ivf,
             SQBuildParams {
@@ -296,7 +306,20 @@ pub fn vector_params_from_details(details: &prost_types::Any) -> Option<VectorIn
                 ..Default::default()
             },
         ),
-        (None, Some(Compression::Rq(rq))) => {
+        (None, Some(diskann), Some(Compression::Rq(rq))) => {
+            let rotation_type =
+                match rabit_quantization::RotationType::try_from(rq.rotation_type).ok()? {
+                    rabit_quantization::RotationType::Matrix => RQRotationType::Matrix,
+                    rabit_quantization::RotationType::Fast => RQRotationType::Fast,
+                };
+            VectorIndexParams::with_ivf_diskann_rq_params(
+                metric,
+                ivf,
+                diskann,
+                RQBuildParams::with_rotation_type(rq.num_bits as u8, rotation_type),
+            )
+        }
+        (None, None, Some(Compression::Rq(rq))) => {
             let rotation_type =
                 match rabit_quantization::RotationType::try_from(rq.rotation_type).ok()? {
                     rabit_quantization::RotationType::Matrix => RQRotationType::Matrix,
@@ -308,26 +331,30 @@ pub fn vector_params_from_details(details: &prost_types::Any) -> Option<VectorIn
                 RQBuildParams::with_rotation_type(rq.num_bits as u8, rotation_type),
             )
         }
-        (Some(hnsw), Some(Compression::Pq(pq))) => VectorIndexParams::with_ivf_hnsw_pq_params(
-            metric,
-            ivf,
-            hnsw,
-            PQBuildParams {
-                num_bits: pq.num_bits as usize,
-                num_sub_vectors: pq.num_sub_vectors as usize,
-                ..Default::default()
-            },
-        ),
-        (Some(hnsw), Some(Compression::Sq(sq))) => VectorIndexParams::with_ivf_hnsw_sq_params(
-            metric,
-            ivf,
-            hnsw,
-            SQBuildParams {
-                num_bits: sq.num_bits as u16,
-                ..Default::default()
-            },
-        ),
-        (Some(hnsw), _) => VectorIndexParams::ivf_hnsw(metric, ivf, hnsw),
+        (Some(hnsw), None, Some(Compression::Pq(pq))) => {
+            VectorIndexParams::with_ivf_hnsw_pq_params(
+                metric,
+                ivf,
+                hnsw,
+                PQBuildParams {
+                    num_bits: pq.num_bits as usize,
+                    num_sub_vectors: pq.num_sub_vectors as usize,
+                    ..Default::default()
+                },
+            )
+        }
+        (Some(hnsw), None, Some(Compression::Sq(sq))) => {
+            VectorIndexParams::with_ivf_hnsw_sq_params(
+                metric,
+                ivf,
+                hnsw,
+                SQBuildParams {
+                    num_bits: sq.num_bits as u16,
+                    ..Default::default()
+                },
+            )
+        }
+        (Some(hnsw), None, _) => VectorIndexParams::ivf_hnsw(metric, ivf, hnsw),
         _ => VectorIndexParams::with_ivf_flat_params(metric, ivf),
     };
 
@@ -1313,6 +1340,7 @@ mod tests {
         IvfHnswFlat,
         IvfHnswPq,
         IvfHnswSq,
+        IvfDiskannRq,
     }
 
     fn build_roundtrip_params(combo: Combo, metric: DistanceType) -> VectorIndexParams {
@@ -1369,6 +1397,12 @@ mod tests {
             Combo::IvfHnswFlat => VectorIndexParams::ivf_hnsw(metric, ivf, hnsw),
             Combo::IvfHnswPq => VectorIndexParams::with_ivf_hnsw_pq_params(metric, ivf, hnsw, pq),
             Combo::IvfHnswSq => VectorIndexParams::with_ivf_hnsw_sq_params(metric, ivf, hnsw, sq),
+            Combo::IvfDiskannRq => VectorIndexParams::with_ivf_diskann_rq_params(
+                metric,
+                ivf,
+                lance_index::vector::diskann::DiskannBuildParams::default().with_r(16),
+                RQBuildParams::with_rotation_type(1, RQRotationType::Matrix),
+            ),
         }
     }
 
@@ -1381,6 +1415,7 @@ mod tests {
     #[case::ivf_hnsw_flat(Combo::IvfHnswFlat)]
     #[case::ivf_hnsw_pq(Combo::IvfHnswPq)]
     #[case::ivf_hnsw_sq(Combo::IvfHnswSq)]
+    #[case::ivf_diskann_rq(Combo::IvfDiskannRq)]
     fn test_vector_index_details_roundtrip(
         #[case] combo: Combo,
         #[values(DistanceType::L2, DistanceType::Cosine)] metric: DistanceType,
@@ -1471,6 +1506,17 @@ mod tests {
                     panic!("expected SQ stage");
                 };
                 assert_eq!(sq.num_bits, 8);
+            }
+            Combo::IvfDiskannRq => {
+                let StageParams::Diskann(diskann) = &restored.stages[1] else {
+                    panic!("expected Diskann stage");
+                };
+                assert_eq!(diskann.r, 16);
+                let StageParams::RQ(rq) = &restored.stages[2] else {
+                    panic!("expected RQ stage");
+                };
+                assert_eq!(rq.num_bits, 1);
+                assert_eq!(rq.rotation_type, RQRotationType::Matrix);
             }
         }
     }

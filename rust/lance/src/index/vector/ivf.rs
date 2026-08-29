@@ -4,7 +4,7 @@
 //! IVF - Inverted File index.
 
 use super::{
-    LogicalIvfView, derive_hnsw_params,
+    LogicalIvfView, derive_diskann_params, derive_hnsw_params,
     pq::{PQIndex, build_pq_model},
     utils::{filter_finite_training_data, maybe_sample_training_data},
 };
@@ -87,6 +87,7 @@ use lance_index::{
     optimize::OptimizeOptions,
     vector::{
         Query, VectorIndex,
+        diskann::Vamana,
         hnsw::{HNSW, HNSWIndex, builder::HnswBuildParams},
         ivf::{
             IvfBuildParams, builder::load_precomputed_partitions, shuffler::shuffle_dataset,
@@ -881,6 +882,32 @@ pub(crate) async fn optimize_vector_indices_v2(
                 distance_type,
                 shuffler,
                 derive_hnsw_params(existing_indices[0].as_ref()),
+                frag_reuse_index,
+                options.clone(),
+            )?
+            .with_ivf(ivf_model.clone())
+            .with_quantizer(quantizer.try_into()?)
+            .with_existing_indices(existing_indices.clone())
+            .with_progress(options.progress.clone())
+            .shuffle_data_input(unindexed)
+            .build()
+            .await?
+        }
+        // IVF_DISKANN_RQ
+        (SubIndexType::Diskann, QuantizationType::Rabit) => {
+            if element_type == DataType::UInt8 || distance_type == DistanceType::Hamming {
+                return Err(Error::invalid_input(
+                    "IVF_DISKANN_RQ does not support Hamming distance or UInt8 (binary) vectors"
+                        .to_string(),
+                ));
+            }
+            IvfIndexBuilder::<Vamana, RabitQuantizer>::new_incremental(
+                dataset.clone(),
+                vector_column.to_owned(),
+                index_dir,
+                distance_type,
+                shuffler,
+                derive_diskann_params(existing_indices[0].as_ref()),
                 frag_reuse_index,
                 options.clone(),
             )?
