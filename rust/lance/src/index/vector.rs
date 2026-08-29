@@ -982,6 +982,9 @@ pub(crate) async fn build_distributed_vector_index(
                     stages
                 )));
             };
+
+            let ivf_model = make_ivf_model();
+
             let summary = IvfIndexBuilder::<Vamana, RabitQuantizer>::new(
                 filtered_dataset,
                 column.to_owned(),
@@ -993,6 +996,10 @@ pub(crate) async fn build_distributed_vector_index(
                 diskann_params.clone(),
                 frag_reuse_index,
             )?
+            .with_ivf(ivf_model)
+            // For distributed shards, keep RQ codes in row-major layout.
+            // A single packing pass is performed in the distributed merge stage.
+            .with_transpose(false)
             .with_fragment_filter(fragment_filter)
             .with_progress(progress.clone())
             .build()
