@@ -1932,6 +1932,7 @@ pub type IvfFlatIndex = IVFIndex<FlatIndex, FlatQuantizer>;
 pub type IvfPq = IVFIndex<FlatIndex, ProductQuantizer>;
 pub type IvfHnswSqIndex = IVFIndex<HNSW, ScalarQuantizer>;
 pub type IvfHnswPqIndex = IVFIndex<HNSW, ProductQuantizer>;
+pub type IvfDiskannRqIndex = IVFIndex<Vamana, RabitQuantizer>;
 
 async fn reconstruct_typed<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
     state: &IvfIndexState<Q>,
@@ -4946,6 +4947,7 @@ mod tests {
 
             let sub_index = match index_type {
                 IndexType::IvfHnswPq | IndexType::IvfHnswSq => "HNSW",
+                IndexType::IvfDiskannRq => "DISKANN",
                 IndexType::IvfPq => "PQ",
                 _ => "FLAT",
             };
