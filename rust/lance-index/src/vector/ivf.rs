@@ -58,6 +58,27 @@ pub fn new_ivf_transformer_with_quantizer(
     quantizer: Quantizer,
     range: Option<Range<u32>>,
 ) -> Result<IvfTransformer> {
+    new_ivf_transformer_with_quantizer_keep_residual(
+        centroids,
+        metric_type,
+        vector_column,
+        quantizer,
+        range,
+        false,
+    )
+}
+
+/// Like [`new_ivf_transformer_with_quantizer`], but when `keep_residual_vector`
+/// is true the RQ transform keeps residual floats for full-precision graph
+/// build (IVF_DISKANN_RQ). IVF_RQ must pass `false` so shuffle stays codes-only.
+pub fn new_ivf_transformer_with_quantizer_keep_residual(
+    centroids: FixedSizeListArray,
+    metric_type: MetricType,
+    vector_column: &str,
+    quantizer: Quantizer,
+    range: Option<Range<u32>>,
+    keep_residual_vector: bool,
+) -> Result<IvfTransformer> {
     match quantizer {
         Quantizer::Flat(_) | Quantizer::FlatBin(_) => Ok(IvfTransformer::new_flat(
             centroids,
@@ -79,9 +100,14 @@ pub fn new_ivf_transformer_with_quantizer(
             sq,
             range,
         )),
-        Quantizer::Rabit(rq) => {
-            IvfTransformer::with_rq(centroids, metric_type, vector_column, rq, range)
-        }
+        Quantizer::Rabit(rq) => IvfTransformer::with_rq(
+            centroids,
+            metric_type,
+            vector_column,
+            rq,
+            range,
+            keep_residual_vector,
+        ),
     }
 }
 
@@ -280,6 +306,7 @@ impl IvfTransformer {
         vector_column: &str,
         rq: RabitQuantizer,
         range: Option<Range<u32>>,
+        keep_residual_vector: bool,
     ) -> Result<Self> {
         let mut transforms: Vec<Arc<dyn Transformer>> =
             vec![Arc::new(super::transform::Flatten::new(vector_column))];
@@ -313,12 +340,10 @@ impl IvfTransformer {
             vector_column,
         )));
 
-        transforms.push(Arc::new(RQTransformer::new(
-            rq,
-            distance_type,
-            centroids.clone(),
-            vector_column,
-        )?));
+        transforms.push(Arc::new(
+            RQTransformer::new(rq, distance_type, centroids.clone(), vector_column)?
+                .with_keep_residual_vector(keep_residual_vector),
+        ));
 
         Ok(Self::new(centroids, distance_type, transforms))
     }

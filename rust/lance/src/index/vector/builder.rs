@@ -730,12 +730,13 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
         let code_column = quantizer.column();
 
         let transformer = Arc::new(
-            lance_index::vector::ivf::new_ivf_transformer_with_quantizer(
+            lance_index::vector::ivf::new_ivf_transformer_with_quantizer_keep_residual(
                 ivf.centroids.clone().unwrap(),
                 self.distance_type,
                 &self.column,
                 quantizer.into(),
                 None,
+                S::index_on_full_precision(),
             )?,
         );
 
@@ -1073,8 +1074,19 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                 distance_type,
                 frag_reuse_index.clone(),
             )?;
+            // Shuffle keeps residual floats for the graph. Drop them from the
+            // storage clone so auxiliary files stay codes-only. If codes are
+            // absent, StorageBuilder still needs the vector column to quantize.
+            let mut storage_batches = Vec::with_capacity(batches.len());
+            for batch in &batches {
+                if batch.column_by_name(quantizer.column()).is_some() {
+                    storage_batches.push(batch.drop_column(&column)?);
+                } else {
+                    storage_batches.push(batch.clone());
+                }
+            }
             let storage = StorageBuilder::new(column, distance_type, quantizer, frag_reuse_index)?
-                .build(batches)?;
+                .build(storage_batches)?;
             let sub_index = S::index_vectors(&flat, sub_index_params)?;
             return Ok((storage, sub_index));
         }
@@ -1728,12 +1740,13 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
         .boxed();
 
         let transformer = Arc::new(
-            lance_index::vector::ivf::new_ivf_transformer_with_quantizer(
+            lance_index::vector::ivf::new_ivf_transformer_with_quantizer_keep_residual(
                 new_centroids.clone(),
                 self.distance_type,
                 &self.column,
                 quantizer.into(),
                 None,
+                S::index_on_full_precision(),
             )?,
         );
 
@@ -2030,12 +2043,13 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
         };
 
         let transformer = Arc::new(
-            lance_index::vector::ivf::new_ivf_transformer_with_quantizer(
+            lance_index::vector::ivf::new_ivf_transformer_with_quantizer_keep_residual(
                 centroids.clone(),
                 self.distance_type,
                 vector_field.name().as_str(),
                 quantizer.into(),
                 None,
+                S::index_on_full_precision(),
             )?,
         );
 
@@ -2649,6 +2663,52 @@ mod tests {
                 "graph node {id} should match a Vamana graph built on residual floats"
             );
         }
+    }
+
+    #[test]
+    fn build_index_vamana_drops_residual_vector_from_aux_storage() {
+        use arrow_array::UInt8Array;
+        use lance_index::vector::SQ_CODE_COLUMN;
+        use lance_index::vector::diskann::{DiskannBuildParams, Vamana};
+        use lance_index::vector::sq::ScalarQuantizer;
+        use lance_index::vector::storage::VectorStore;
+
+        let dim = 8i32;
+        let column = "vec";
+        let batch = partition_float_batch(
+            vec![1000, 2000, 3000, 4000],
+            (0..4 * dim).map(|i| i as f32).collect(),
+            dim,
+            column,
+        );
+        let sq_codes = FixedSizeListArray::try_new_from_values(
+            UInt8Array::from(vec![0u8; 4 * dim as usize]),
+            dim,
+        )
+        .unwrap();
+        let batch = batch
+            .try_with_column(
+                Field::new(SQ_CODE_COLUMN, sq_codes.data_type().clone(), true),
+                Arc::new(sq_codes),
+            )
+            .unwrap();
+
+        let (storage, vamana) = IvfIndexBuilder::<Vamana, ScalarQuantizer>::build_index(
+            DistanceType::L2,
+            ScalarQuantizer::new(8, dim as usize),
+            DiskannBuildParams::default().with_r(2).with_l_build(4),
+            vec![batch],
+            column.to_string(),
+            None,
+        )
+        .unwrap();
+
+        assert!(
+            storage.schema().field_with_name(column).is_err(),
+            "auxiliary storage must not keep residual floats"
+        );
+        assert!(storage.schema().field_with_name(SQ_CODE_COLUMN).is_ok());
+        assert_eq!(vamana.len(), 4);
     }
 
     #[test]

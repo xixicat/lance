@@ -60,6 +60,10 @@ pub struct RQTransformer {
     centroids_norm_square: Option<Float32Array>,
     rotated_centroids: Option<Vec<f32>>,
     vector_column: String,
+    /// When true, residual floats stay in the batch after RQ codes are added
+    /// so IVF_DISKANN_RQ can graph on full precision. IVF_RQ must leave this
+    /// false (codes-only shuffle).
+    keep_residual_vector: bool,
 }
 
 impl RQTransformer {
@@ -83,7 +87,18 @@ impl RQTransformer {
             centroids_norm_square,
             rotated_centroids,
             vector_column: vector_column.into(),
+            keep_residual_vector: false,
         })
+    }
+
+    /// Keep the residual vector column after adding RQ codes and factors.
+    ///
+    /// Default is `false` so IVF_RQ shuffle output stays codes-only.
+    /// IVF_DISKANN_RQ sets this to `true` so partition batches still carry
+    /// residual floats for full-precision graph build.
+    pub fn with_keep_residual_vector(mut self, keep_residual_vector: bool) -> Self {
+        self.keep_residual_vector = keep_residual_vector;
+        self
     }
 }
 
@@ -477,9 +492,13 @@ impl Transformer for RQTransformer {
             }
         }
 
-        let batch = batch
-            .drop_column(&self.vector_column)?
-            .drop_column(CENTROID_DIST_COLUMN)?;
+        let batch = if self.keep_residual_vector {
+            batch.drop_column(CENTROID_DIST_COLUMN)?
+        } else {
+            batch
+                .drop_column(&self.vector_column)?
+                .drop_column(CENTROID_DIST_COLUMN)?
+        };
         Ok(batch)
     }
 }
@@ -497,7 +516,7 @@ mod tests {
     use crate::vector::bq::RQRotationType;
     use crate::vector::bq::builder::RabitQuantizer;
     use crate::vector::bq::ex_dot::blocked_ex_code_bytes;
-    use crate::vector::bq::storage::RABIT_BLOCKED_EX_CODE_COLUMN;
+    use crate::vector::bq::storage::{RABIT_BLOCKED_EX_CODE_COLUMN, RABIT_CODE_COLUMN};
     use crate::vector::transform::Transformer;
     use crate::vector::{CENTROID_DIST_COLUMN, PART_ID_COLUMN};
 
@@ -505,6 +524,38 @@ mod tests {
         ADD_FACTORS_COLUMN, ERROR_FACTORS_COLUMN, EX_ADD_FACTORS_COLUMN, EX_SCALE_FACTORS_COLUMN,
         RQTransformer, compute_raw_query_factors, error_factor_value,
     };
+
+    fn residual_batch() -> (RabitQuantizer, RecordBatch) {
+        let rq = RabitQuantizer::new_with_rotation::<Float32Type>(1, 8, RQRotationType::Fast);
+        let residual_vectors = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![
+                1.0, -2.0, 3.0, -4.0, 1.5, -2.5, 3.5, -4.5, 0.5, -1.0, 1.5, -2.0, 2.5, -3.0, 3.5,
+                -4.0,
+            ]),
+            8,
+        )
+        .unwrap();
+        let batch = RecordBatch::try_from_iter(vec![
+            ("vector", Arc::new(residual_vectors) as ArrayRef),
+            (
+                PART_ID_COLUMN,
+                Arc::new(UInt32Array::from(vec![0, 0])) as ArrayRef,
+            ),
+            (
+                CENTROID_DIST_COLUMN,
+                Arc::new(Float32Array::from(vec![73.0f32, 47.0])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        (rq, batch)
+    }
+
+    fn residual_transformer(rq: RabitQuantizer) -> RQTransformer {
+        let centroids =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.0f32; 8]), 8)
+                .unwrap();
+        RQTransformer::new(rq, DistanceType::L2, centroids, "vector").unwrap()
+    }
 
     #[test]
     fn test_rq_transformer_writes_multi_bit_ex_factors() {
@@ -685,5 +736,30 @@ mod tests {
         let ex_scale_factors = factors.ex_scale_factors.unwrap();
         assert!((ex_add_factors.value(0) + 2.6666667).abs() < 1e-5);
         assert!((ex_scale_factors.value(0) + 1.1111112).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_rq_transformer_default_drops_residual_vector_column() {
+        let (rq, batch) = residual_batch();
+        let transformed = residual_transformer(rq).transform(&batch).unwrap();
+        assert!(transformed.column_by_name("vector").is_none());
+        assert!(transformed.column_by_name(CENTROID_DIST_COLUMN).is_none());
+        assert!(transformed.column_by_name(RABIT_CODE_COLUMN).is_some());
+        assert!(transformed.column_by_name(ADD_FACTORS_COLUMN).is_some());
+    }
+
+    #[test]
+    fn test_rq_transformer_keep_residual_vector_retains_column() {
+        let (rq, batch) = residual_batch();
+        let transformer = residual_transformer(rq).with_keep_residual_vector(true);
+        let transformed = transformer.transform(&batch).unwrap();
+        assert!(transformed.column_by_name("vector").is_some());
+        assert!(transformed.column_by_name(CENTROID_DIST_COLUMN).is_none());
+        assert!(transformed.column_by_name(RABIT_CODE_COLUMN).is_some());
+        assert!(transformed.column_by_name(ADD_FACTORS_COLUMN).is_some());
+        assert_eq!(
+            transformed.column_by_name("vector").unwrap().len(),
+            batch.num_rows()
+        );
     }
 }
