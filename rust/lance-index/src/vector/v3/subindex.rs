@@ -13,7 +13,7 @@ use lance_core::{Error, Result};
 use crate::metrics::MetricsCollector;
 use crate::vector::graph::OrderedNode;
 use crate::vector::storage::{QueryResidual, QueryScratch, VectorStore};
-use crate::vector::{flat, hnsw};
+use crate::vector::{diskann, flat, hnsw};
 use crate::{prefilter::PreFilter, vector::Query};
 /// A sub index for IVF index
 pub trait IvfSubIndex: Send + Sync + Debug + DeepSizeOf {
@@ -125,6 +125,7 @@ pub trait IvfSubIndex: Send + Sync + Debug + DeepSizeOf {
 pub enum SubIndexType {
     Flat,
     Hnsw,
+    Diskann,
 }
 
 impl std::fmt::Display for SubIndexType {
@@ -132,6 +133,7 @@ impl std::fmt::Display for SubIndexType {
         match self {
             Self::Flat => write!(f, "{}", flat::index::FlatIndex::name()),
             Self::Hnsw => write!(f, "{}", hnsw::builder::HNSW::name()),
+            Self::Diskann => write!(f, "{}", diskann::Vamana::name()),
         }
     }
 }
@@ -143,7 +145,22 @@ impl TryFrom<&str> for SubIndexType {
         match value {
             "FLAT" => Ok(Self::Flat),
             "HNSW" => Ok(Self::Hnsw),
+            diskann::DISKANN_TYPE => Ok(Self::Diskann),
             _ => Err(Error::index(format!("unknown sub index type {}", value))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diskann_display_and_try_from() {
+        assert_eq!(SubIndexType::Diskann.to_string(), "DISKANN");
+        assert!(matches!(
+            SubIndexType::try_from("DISKANN").unwrap(),
+            SubIndexType::Diskann
+        ));
     }
 }

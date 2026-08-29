@@ -2034,6 +2034,9 @@ pub(crate) async fn remap_index_file_v3(
             .remap(mapping)
             .await
         }
+        (SubIndexType::Diskann, _) => Err(Error::not_supported(
+            "IVF_DISKANN_RQ remap not wired".to_string(),
+        )),
     }
 }
 

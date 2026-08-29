@@ -2470,4 +2470,12 @@ mod tests {
         let row_ids = batches[0][ROW_ID].as_primitive::<UInt64Type>();
         assert_eq!(row_ids.values(), &[4, 3, 2, 1, 0]);
     }
+
+    #[test]
+    fn diskann_rq_index_type_string() {
+        assert_eq!(
+            index_type_string(SubIndexType::Diskann, QuantizationType::Rabit),
+            "IVF_DISKANN_RQ"
+        );
+    }
 }

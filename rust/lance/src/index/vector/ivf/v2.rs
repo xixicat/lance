@@ -45,6 +45,7 @@ use lance_index::vector::bq::builder::RabitQuantizer;
 use lance_index::vector::bq::ex_dot::{blocked_ex_code_bytes, padded_query_len};
 use lance_index::vector::bq::rabit_ex_bits;
 use lance_index::vector::bq::storage::{RabitQueryEstimator, SEGMENT_NUM_CODES};
+use lance_index::vector::diskann::Vamana;
 use lance_index::vector::flat::index::{FlatBinQuantizer, FlatIndex, FlatQuantizer};
 use lance_index::vector::graph::OrderedNode;
 use lance_index::vector::hnsw::HNSW;
@@ -458,6 +459,16 @@ impl<Q: Quantization + 'static> IvfStateEntry for IvfIndexState<Q> {
                 }
                 SubIndexType::Hnsw => {
                     reconstruct_typed::<HNSW, Q>(
+                        self,
+                        object_store,
+                        file_metadata_cache,
+                        index_cache,
+                        frag_reuse_index,
+                    )
+                    .await
+                }
+                SubIndexType::Diskann => {
+                    reconstruct_typed::<Vamana, Q>(
                         self,
                         object_store,
                         file_metadata_cache,
@@ -1322,6 +1333,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> Index for IVFIndex<S, 
             (SubIndexType::Hnsw, QuantizationType::Scalar) => IndexType::IvfHnswSq,
             (SubIndexType::Hnsw, QuantizationType::Flat)
             | (SubIndexType::Hnsw, QuantizationType::FlatBin) => IndexType::IvfHnswFlat,
+            (SubIndexType::Diskann, QuantizationType::Rabit) => IndexType::IvfDiskannRq,
             (sub_index_type, quantization_type) => {
                 unimplemented!(
                     "unsupported index type: {}, {}",

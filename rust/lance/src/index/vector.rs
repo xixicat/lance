@@ -1551,6 +1551,11 @@ pub(crate) async fn build_vector_index_incremental(
                 }
             }
         }
+        (SubIndexType::Diskann, _) => {
+            return Err(Error::not_supported(
+                "IVF_DISKANN_RQ build not wired".to_string(),
+            ));
+        }
     }
 }
 
@@ -1925,6 +1930,11 @@ pub async fn initialize_vector_index(
                 }
             }
         }
+        (SubIndexType::Diskann, _) => {
+            return Err(Error::not_supported(
+                "IVF_DISKANN_RQ build not wired".to_string(),
+            ));
+        }
     };
 
     let new_uuid = Uuid::new_v4();
@@ -2101,6 +2111,8 @@ fn vector_index_type(index: &dyn VectorIndex) -> IndexType {
         (SubIndexType::Hnsw, QuantizationType::Product) => IndexType::IvfHnswPq,
         (SubIndexType::Hnsw, QuantizationType::Scalar) => IndexType::IvfHnswSq,
         (SubIndexType::Hnsw, QuantizationType::Rabit) => IndexType::Vector,
+        (SubIndexType::Diskann, QuantizationType::Rabit) => IndexType::IvfDiskannRq,
+        (SubIndexType::Diskann, _) => IndexType::Vector,
     }
 }
 
@@ -2184,6 +2196,11 @@ pub(crate) fn fresh_vector_segment_params(
             return Err(Error::index(
                 "Cannot build a fresh IVF_HNSW_RQ segment: this index type is unsupported"
                     .to_string(),
+            ));
+        }
+        (SubIndexType::Diskann, _) => {
+            return Err(Error::not_supported(
+                "IVF_DISKANN_RQ build not wired".to_string(),
             ));
         }
     })
