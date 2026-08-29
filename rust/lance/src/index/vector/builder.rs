@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::{collections::HashMap, pin::Pin};
 
 use arrow::array::{AsArray as _, PrimitiveBuilder, UInt32Builder, UInt64Builder};
-use arrow::compute::sort_to_indices;
+use arrow::compute::{concat_batches, sort_to_indices};
 use arrow::datatypes::{self};
 use arrow::datatypes::{Float16Type, Float64Type, UInt8Type, UInt64Type};
 use arrow_array::types::Float32Type;
@@ -34,6 +34,8 @@ use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::optimize::OptimizeOptions;
 use lance_index::progress::{IndexBuildProgress, NoopIndexBuildProgress};
 use lance_index::vector::bq::storage::{RABIT_CODE_COLUMN, unpack_codes};
+use lance_index::vector::flat::index::FlatMetadata;
+use lance_index::vector::flat::storage::{FLAT_COLUMN, FlatFloatStorage};
 use lance_index::vector::kmeans::KMeansParams;
 use lance_index::vector::pq::storage::transpose;
 use lance_index::vector::quantizer::{
@@ -116,6 +118,53 @@ fn apply_centroid_splits(
         concatenated,
         original.value_length(),
     )?)
+}
+
+/// Build [`FlatFloatStorage`] from the same partition batches [`StorageBuilder`]
+/// concatenates, preserving real row ids. Used when the sub-index graphs on
+/// full-precision residual vectors while quantized codes are written separately.
+fn full_precision_float_storage(
+    batches: &[RecordBatch],
+    vector_column: &str,
+    distance_type: DistanceType,
+    frag_reuse_index: Option<Arc<FragReuseIndex>>,
+) -> Result<FlatFloatStorage> {
+    let batch = concat_batches(batches[0].schema_ref(), batches.iter())?;
+    let vectors = batch.column_by_name(vector_column).ok_or_else(|| {
+        Error::invalid_input(format!(
+            "vector column {vector_column} not found for full-precision index build"
+        ))
+    })?;
+    let DataType::FixedSizeList(field, dim) = vectors.data_type() else {
+        return Err(Error::invalid_input(format!(
+            "vector column {vector_column} must be FixedSizeList, got {:?}",
+            vectors.data_type()
+        )));
+    };
+    if field.data_type() == &DataType::UInt8 {
+        return Err(Error::invalid_input(format!(
+            "UInt8 vector element type is not supported for full-precision DiskANN graph build (column {vector_column})"
+        )));
+    }
+
+    let row_ids = batch
+        .column_by_name(ROW_ID)
+        .ok_or_else(|| Error::schema(format!("column {ROW_ID} not found")))?
+        .clone();
+    let vectors = vectors.clone();
+    let flat_batch = RecordBatch::try_new(
+        Arc::new(arrow_schema::Schema::new(vec![
+            ROW_ID_FIELD.as_ref().clone(),
+            Field::new(FLAT_COLUMN, vectors.data_type().clone(), true),
+        ])),
+        vec![row_ids, vectors],
+    )?;
+    FlatFloatStorage::try_from_batch(
+        flat_batch,
+        &FlatMetadata { dim: *dim as usize },
+        distance_type,
+        frag_reuse_index,
+    )
 }
 
 // Builder for IVF index
@@ -1014,6 +1063,22 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
         column: String,
         frag_reuse_index: Option<Arc<FragReuseIndex>>,
     ) -> Result<(Q::Storage, S)> {
+        // Scheme B: write Q::Storage (e.g. RQ codes) for auxiliary search, but
+        // build the graph on residual float vectors. Concat order of `batches`
+        // must match so graph node i lines up with quantized code i.
+        if S::index_on_full_precision() && Q::quantization_type() != QuantizationType::Flat {
+            let flat = full_precision_float_storage(
+                &batches,
+                &column,
+                distance_type,
+                frag_reuse_index.clone(),
+            )?;
+            let storage = StorageBuilder::new(column, distance_type, quantizer, frag_reuse_index)?
+                .build(batches)?;
+            let sub_index = S::index_vectors(&flat, sub_index_params)?;
+            return Ok((storage, sub_index));
+        }
+
         let storage = StorageBuilder::new(column, distance_type, quantizer, frag_reuse_index)?
             .build(batches)?;
         let sub_index = S::index_vectors(&storage, sub_index_params)?;
@@ -2476,6 +2541,158 @@ mod tests {
         assert_eq!(
             index_type_string(SubIndexType::Diskann, QuantizationType::Rabit),
             "IVF_DISKANN_RQ"
+        );
+    }
+
+    fn partition_float_batch(
+        row_ids: Vec<u64>,
+        values: Vec<f32>,
+        dim: i32,
+        column: &str,
+    ) -> RecordBatch {
+        let fsl = FixedSizeListArray::try_new_from_values(Float32Array::from(values), dim).unwrap();
+        RecordBatch::try_new(
+            Arc::new(arrow_schema::Schema::new(vec![
+                ROW_ID_FIELD.clone(),
+                Field::new(column, fsl.data_type().clone(), true),
+            ])),
+            vec![Arc::new(UInt64Array::from(row_ids)), Arc::new(fsl)],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn build_index_vamana_graphs_on_full_precision_vectors() {
+        use arrow::compute::concat_batches;
+        use lance_index::vector::diskann::{DiskannBuildParams, Vamana};
+        use lance_index::vector::flat::index::FlatMetadata;
+        use lance_index::vector::flat::storage::{FLAT_COLUMN, FlatFloatStorage};
+        use lance_index::vector::hnsw::HNSW;
+        use lance_index::vector::sq::ScalarQuantizer;
+
+        assert!(Vamana::index_on_full_precision());
+        assert!(
+            !HNSW::index_on_full_precision(),
+            "HNSW must keep the default (graph on quantized storage)"
+        );
+
+        let dim = 8i32;
+        let column = "vec";
+        // Two batches so concat order is observable: node i must match RQ/SQ code i.
+        let batch0 = partition_float_batch(
+            vec![1000, 2000, 3000, 4000],
+            (0..4 * dim).map(|i| i as f32).collect(),
+            dim,
+            column,
+        );
+        let batch1 = partition_float_batch(
+            vec![10, 20, 30, 40],
+            (4 * dim..8 * dim).map(|i| i as f32 * 0.25).collect(),
+            dim,
+            column,
+        );
+        let batches = vec![batch0, batch1];
+        let concatenated = concat_batches(batches[0].schema_ref(), batches.iter()).unwrap();
+        let fsl = concatenated
+            .column_by_name(column)
+            .unwrap()
+            .as_fixed_size_list()
+            .clone();
+
+        let mut sq = ScalarQuantizer::new(8, dim as usize);
+        sq.update_bounds::<Float32Type>(&fsl).unwrap();
+        let params = DiskannBuildParams::default()
+            .with_r(4)
+            .with_l_build(8)
+            .with_use_medoid(true);
+
+        let (storage, vamana) = IvfIndexBuilder::<Vamana, ScalarQuantizer>::build_index(
+            DistanceType::L2,
+            sq,
+            params.clone(),
+            batches,
+            column.to_string(),
+            None,
+        )
+        .unwrap();
+
+        let expected_row_ids = [1000u64, 2000, 3000, 4000, 10, 20, 30, 40];
+        assert_eq!(storage.len(), expected_row_ids.len());
+        assert_eq!(vamana.len(), expected_row_ids.len());
+        let stored_ids: Vec<u64> = storage.row_ids().copied().collect();
+        assert_eq!(stored_ids, expected_row_ids);
+
+        let flat_batch = RecordBatch::try_new(
+            Arc::new(arrow_schema::Schema::new(vec![
+                ROW_ID_FIELD.clone(),
+                Field::new(FLAT_COLUMN, fsl.data_type().clone(), true),
+            ])),
+            vec![
+                concatenated.column_by_name(ROW_ID).unwrap().clone(),
+                concatenated.column_by_name(column).unwrap().clone(),
+            ],
+        )
+        .unwrap();
+        let flat = FlatFloatStorage::try_from_batch(
+            flat_batch,
+            &FlatMetadata { dim: dim as usize },
+            DistanceType::L2,
+            None,
+        )
+        .unwrap();
+        let expected = Vamana::index_vectors(&flat, params).unwrap();
+        assert_eq!(vamana.entry_point(), expected.entry_point());
+        for id in 0..expected.len() as u32 {
+            assert_eq!(
+                vamana.neighbors(id),
+                expected.neighbors(id),
+                "graph node {id} should match a Vamana graph built on residual floats"
+            );
+        }
+    }
+
+    #[test]
+    fn build_index_vamana_rejects_uint8_element_type() {
+        use arrow_array::UInt8Array;
+        use lance_index::vector::diskann::{DiskannBuildParams, Vamana};
+        use lance_index::vector::sq::ScalarQuantizer;
+
+        let dim = 8i32;
+        let column = "vec";
+        let fsl = FixedSizeListArray::try_new_from_values(
+            UInt8Array::from(vec![1u8; 4 * dim as usize]),
+            dim,
+        )
+        .unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::new(arrow_schema::Schema::new(vec![
+                ROW_ID_FIELD.clone(),
+                Field::new(column, fsl.data_type().clone(), true),
+            ])),
+            vec![
+                Arc::new(UInt64Array::from(vec![7u64, 8, 9, 10])),
+                Arc::new(fsl),
+            ],
+        )
+        .unwrap();
+
+        let err = IvfIndexBuilder::<Vamana, ScalarQuantizer>::build_index(
+            DistanceType::L2,
+            ScalarQuantizer::new(8, dim as usize),
+            DiskannBuildParams::default().with_r(2).with_l_build(4),
+            vec![batch],
+            column.to_string(),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput { .. }),
+            "expected InvalidInput, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("UInt8") && msg.contains("full-precision"),
+            "error should mention UInt8 and full-precision, got {msg}"
         );
     }
 }
