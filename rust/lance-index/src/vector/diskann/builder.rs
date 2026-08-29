@@ -35,7 +35,9 @@ use crate::vector::graph::{
     BorrowingGraph, DISTS_FIELD, NEIGHBORS_FIELD, OrderedFloat, OrderedNode, Visited,
     VisitedGenerator,
 };
-use crate::vector::storage::{DistCalculator, VectorStore};
+use crate::vector::storage::{
+    DistCalculator, DistanceCalculatorOptions, QueryResidual, QueryScratch, VectorStore,
+};
 use crate::vector::v3::subindex::IvfSubIndex;
 
 struct VamanaCore {
@@ -402,19 +404,18 @@ fn add_backedges(
 impl Vamana {
     fn search_graph(
         &self,
-        query: ArrayRef,
         params: &DiskannQueryParams,
-        storage: &impl VectorStore,
         bitset: Option<&Visited>,
         visited_generator: &mut VisitedGenerator,
+        dist_calc: &impl DistCalculator,
+        storage_len: usize,
     ) -> Vec<OrderedNode> {
-        let dist_calc = storage.dist_calculator(query, params.dist_q_c);
-        let mut visited = visited_generator.generate(storage.len().max(1));
+        let mut visited = visited_generator.generate(storage_len.max(1));
         let mut scratch = SearchScratch::new();
         vamana_search(
             self.graph(),
             self.entry_point(),
-            &dist_calc,
+            dist_calc,
             params.l_search,
             bitset,
             self.params().prefetch_distance,
@@ -425,16 +426,14 @@ impl Vamana {
 
     fn flat_search(
         &self,
-        storage: &impl VectorStore,
-        query: ArrayRef,
         k: usize,
         prefilter_bitset: Visited,
         params: &DiskannQueryParams,
+        dist_calc: &impl DistCalculator,
     ) -> Vec<OrderedNode> {
         let lower_bound: OrderedFloat = params.lower_bound.unwrap_or(f32::MIN).into();
         let upper_bound: OrderedFloat = params.upper_bound.unwrap_or(f32::MAX).into();
 
-        let dist_calc = storage.dist_calculator(query, params.dist_q_c);
         let mut heap = BinaryHeap::<OrderedNode>::with_capacity(k);
 
         match self.params().prefetch_distance {
@@ -485,6 +484,90 @@ impl Vamana {
             }
         };
         heap.into_sorted_vec()
+    }
+
+    fn search_with_calculator(
+        &self,
+        k: usize,
+        params: &DiskannQueryParams,
+        storage: &impl VectorStore,
+        prefilter: Arc<dyn PreFilter>,
+        dist_calc: &impl DistCalculator,
+    ) -> Result<RecordBatch> {
+        if params.l_search < k {
+            return Err(Error::index(
+                "l_search must be greater than or equal to k".to_string(),
+            ));
+        }
+
+        if self.is_empty() {
+            return Ok(RecordBatch::new_empty(VECTOR_RESULT_SCHEMA.clone()));
+        }
+
+        let mut prefilter_generator = self
+            .inner
+            .visited_generator_queue
+            .pop()
+            .unwrap_or_else(|| VisitedGenerator::new(storage.len()));
+        let mut search_generator = self
+            .inner
+            .visited_generator_queue
+            .pop()
+            .unwrap_or_else(|| VisitedGenerator::new(storage.len()));
+
+        let deleted = &self.inner.deleted;
+        let results = if prefilter.is_empty() && deleted.is_empty() {
+            self.search_graph(
+                params,
+                None,
+                &mut search_generator,
+                dist_calc,
+                storage.len(),
+            )
+        } else {
+            let mut keep = prefilter_generator.generate(storage.len());
+            if prefilter.is_empty() {
+                for id in 0..storage.len() as u32 {
+                    if !deleted.contains(id) {
+                        keep.insert(id);
+                    }
+                }
+            } else {
+                let indices = prefilter.filter_row_ids(Box::new(storage.row_ids()));
+                for index in indices {
+                    let id = index as u32;
+                    if !deleted.contains(id) {
+                        keep.insert(id);
+                    }
+                }
+            }
+            let remained = keep.count_ones();
+            if remained == storage.len() {
+                drop(keep);
+                self.search_graph(
+                    params,
+                    None,
+                    &mut search_generator,
+                    dist_calc,
+                    storage.len(),
+                )
+            } else if remained < self.len() * 10 / 100 {
+                self.flat_search(k, keep, params, dist_calc)
+            } else {
+                self.search_graph(
+                    params,
+                    Some(&keep),
+                    &mut search_generator,
+                    dist_calc,
+                    storage.len(),
+                )
+            }
+        };
+
+        let _ = self.inner.visited_generator_queue.push(prefilter_generator);
+        let _ = self.inner.visited_generator_queue.push(search_generator);
+
+        results_to_batch(results, storage, k, params)
     }
 }
 
@@ -563,62 +646,35 @@ impl IvfSubIndex for Vamana {
         prefilter: Arc<dyn PreFilter>,
         _metrics: &dyn MetricsCollector,
     ) -> Result<RecordBatch> {
-        if params.l_search < k {
-            return Err(Error::index(
-                "l_search must be greater than or equal to k".to_string(),
-            ));
-        }
+        let dist_calc = storage.dist_calculator(query, params.dist_q_c);
+        self.search_with_calculator(k, &params, storage, prefilter, &dist_calc)
+    }
 
-        if self.is_empty() {
-            return Ok(RecordBatch::new_empty(VECTOR_RESULT_SCHEMA.clone()));
-        }
-
-        let mut prefilter_generator = self
-            .inner
-            .visited_generator_queue
-            .pop()
-            .unwrap_or_else(|| VisitedGenerator::new(storage.len()));
-        let mut search_generator = self
-            .inner
-            .visited_generator_queue
-            .pop()
-            .unwrap_or_else(|| VisitedGenerator::new(storage.len()));
-
-        let deleted = &self.inner.deleted;
-        let results = if prefilter.is_empty() && deleted.is_empty() {
-            self.search_graph(query, &params, storage, None, &mut search_generator)
-        } else {
-            let mut keep = prefilter_generator.generate(storage.len());
-            if prefilter.is_empty() {
-                for id in 0..storage.len() as u32 {
-                    if !deleted.contains(id) {
-                        keep.insert(id);
-                    }
-                }
-            } else {
-                let indices = prefilter.filter_row_ids(Box::new(storage.row_ids()));
-                for index in indices {
-                    let id = index as u32;
-                    if !deleted.contains(id) {
-                        keep.insert(id);
-                    }
-                }
-            }
-            let remained = keep.count_ones();
-            if remained == storage.len() {
-                drop(keep);
-                self.search_graph(query, &params, storage, None, &mut search_generator)
-            } else if remained < self.len() * 10 / 100 {
-                self.flat_search(storage, query, k, keep, &params)
-            } else {
-                self.search_graph(query, &params, storage, Some(&keep), &mut search_generator)
-            }
-        };
-
-        let _ = self.inner.visited_generator_queue.push(prefilter_generator);
-        let _ = self.inner.visited_generator_queue.push(search_generator);
-
-        results_to_batch(results, storage, k, &params)
+    #[instrument(
+        level = "debug",
+        skip(self, query, storage, prefilter, _metrics, residual, scratch)
+    )]
+    fn search_with_scratch(
+        &self,
+        query: ArrayRef,
+        k: usize,
+        params: Self::QueryParams,
+        storage: &impl VectorStore,
+        prefilter: Arc<dyn PreFilter>,
+        _metrics: &dyn MetricsCollector,
+        residual: Option<QueryResidual<'_>>,
+        scratch: &mut QueryScratch,
+    ) -> Result<RecordBatch> {
+        let dist_calc = storage.dist_calculator_with_scratch(
+            query,
+            params.dist_q_c,
+            residual,
+            &mut scratch.query_f32,
+            DistanceCalculatorOptions {
+                approx_mode: params.approx_mode,
+            },
+        );
+        self.search_with_calculator(k, &params, storage, prefilter, &dist_calc)
     }
 
     fn index_vectors(storage: &impl VectorStore, params: Self::BuildParams) -> Result<Self>
@@ -667,7 +723,7 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::Arc;
 
-    use arrow_array::{ArrayRef, FixedSizeListArray, Float32Array};
+    use arrow_array::{ArrayRef, FixedSizeListArray, Float32Array, RecordBatch};
     use lance_arrow::FixedSizeListArrayExt;
     use lance_linalg::distance::DistanceType;
     use lance_testing::datagen::generate_random_array;
@@ -680,7 +736,9 @@ mod tests {
     use crate::vector::diskann::search::{SearchScratch, vamana_search};
     use crate::vector::flat::storage::FlatFloatStorage;
     use crate::vector::graph::VisitedGenerator;
-    use crate::vector::storage::{DistCalculator, VectorStore};
+    use crate::vector::storage::{
+        DistCalculator, DistanceCalculatorOptions, QueryResidual, QueryScratch, VectorStore,
+    };
     use crate::vector::v3::subindex::IvfSubIndex;
 
     fn l2_store(n: usize, dim: usize) -> (FixedSizeListArray, FlatFloatStorage) {
@@ -827,6 +885,7 @@ mod tests {
             lower_bound: None,
             upper_bound: None,
             dist_q_c: 0.0,
+            approx_mode: crate::vector::ApproxMode::Normal,
         }
     }
 
@@ -1005,5 +1064,192 @@ mod tests {
     #[test]
     fn index_on_full_precision_is_true() {
         assert!(Vamana::index_on_full_precision());
+    }
+
+    fn top1_id_and_dist(batch: &RecordBatch) -> (u64, f32) {
+        use crate::vector::DIST_COL;
+        use arrow::array::AsArray;
+        use arrow::datatypes::{Float32Type, UInt64Type};
+        use lance_core::ROW_ID;
+
+        assert!(batch.num_rows() >= 1, "expected at least one search result");
+        (
+            batch[ROW_ID].as_primitive::<UInt64Type>().value(0),
+            batch[DIST_COL].as_primitive::<Float32Type>().value(0),
+        )
+    }
+
+    /// Forwards L2 [`FlatFloatStorage`] and counts `dist_calculator_with_scratch`.
+    #[derive(Clone)]
+    struct ScratchRecordingStore {
+        inner: FlatFloatStorage,
+        scratch_hits: Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    impl ScratchRecordingStore {
+        fn new(inner: FlatFloatStorage) -> Self {
+            Self {
+                inner,
+                scratch_hits: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            }
+        }
+
+        fn scratch_hits(&self) -> u32 {
+            self.scratch_hits.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl VectorStore for ScratchRecordingStore {
+        type DistanceCalculator<'a> = <FlatFloatStorage as VectorStore>::DistanceCalculator<'a>;
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self.inner.as_any()
+        }
+
+        fn schema(&self) -> &arrow_schema::SchemaRef {
+            self.inner.schema()
+        }
+
+        fn to_batches(&self) -> lance_core::Result<impl Iterator<Item = RecordBatch> + Send> {
+            self.inner.to_batches()
+        }
+
+        fn len(&self) -> usize {
+            self.inner.len()
+        }
+
+        fn distance_type(&self) -> DistanceType {
+            self.inner.distance_type()
+        }
+
+        fn row_id(&self, id: u32) -> u64 {
+            self.inner.row_id(id)
+        }
+
+        fn row_ids(&self) -> impl Iterator<Item = &u64> {
+            self.inner.row_ids()
+        }
+
+        fn append_batch(
+            &self,
+            batch: RecordBatch,
+            vector_column: &str,
+        ) -> lance_core::Result<Self> {
+            Ok(Self {
+                inner: self.inner.append_batch(batch, vector_column)?,
+                scratch_hits: Arc::clone(&self.scratch_hits),
+            })
+        }
+
+        fn dist_calculator(&self, query: ArrayRef, dist_q_c: f32) -> Self::DistanceCalculator<'_> {
+            self.inner.dist_calculator(query, dist_q_c)
+        }
+
+        fn dist_calculator_from_id(&self, id: u32) -> Self::DistanceCalculator<'_> {
+            self.inner.dist_calculator_from_id(id)
+        }
+
+        fn dist_calculator_with_scratch<'a>(
+            &'a self,
+            query: ArrayRef,
+            dist_q_c: f32,
+            residual: Option<QueryResidual<'a>>,
+            f32_scratch: &'a mut Vec<f32>,
+            options: DistanceCalculatorOptions,
+        ) -> Self::DistanceCalculator<'a> {
+            self.scratch_hits
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner
+                .dist_calculator_with_scratch(query, dist_q_c, residual, f32_scratch, options)
+        }
+    }
+
+    #[test]
+    fn search_with_scratch_matches_search_top1_when_dist_q_c_nonzero() {
+        const N: usize = 64;
+        const DIM: usize = 8;
+        const K: usize = 1;
+        const L_SEARCH: usize = 16;
+        const DIST_Q_C: f32 = 1.5;
+
+        let (fsl, store) = l2_store(N, DIM);
+        let vamana = Vamana::index_vectors(&store, DiskannBuildParams::default()).unwrap();
+        let store = ScratchRecordingStore::new(store);
+        let query = fsl.value(0);
+        let mut params = query_params(L_SEARCH);
+        params.dist_q_c = DIST_Q_C;
+
+        let baseline = vamana
+            .search(
+                query.clone(),
+                K,
+                params,
+                &store,
+                Arc::new(NoFilter),
+                &NoOpMetricsCollector,
+            )
+            .unwrap();
+
+        let mut scratch = QueryScratch::new();
+        let with_scratch = vamana
+            .search_with_scratch(
+                query,
+                K,
+                params,
+                &store,
+                Arc::new(NoFilter),
+                &NoOpMetricsCollector,
+                Some(QueryResidual::Centroid(fsl.value(1).as_ref())),
+                &mut scratch,
+            )
+            .unwrap();
+
+        assert!(
+            store.scratch_hits() >= 1,
+            "search_with_scratch must build dist_calculator_with_scratch (hits={})",
+            store.scratch_hits()
+        );
+        assert_eq!(top1_id_and_dist(&with_scratch), top1_id_and_dist(&baseline));
+    }
+
+    #[test]
+    fn search_with_scratch_residual_none_matches_search_top1() {
+        const N: usize = 64;
+        const DIM: usize = 8;
+        const K: usize = 1;
+        const L_SEARCH: usize = 16;
+
+        let (fsl, store) = l2_store(N, DIM);
+        let vamana = Vamana::index_vectors(&store, DiskannBuildParams::default()).unwrap();
+        let query = fsl.value(0);
+        let mut params = query_params(L_SEARCH);
+        params.dist_q_c = 2.25;
+
+        let baseline = vamana
+            .search(
+                query.clone(),
+                K,
+                params,
+                &store,
+                Arc::new(NoFilter),
+                &NoOpMetricsCollector,
+            )
+            .unwrap();
+
+        let mut scratch = QueryScratch::new();
+        let with_scratch = vamana
+            .search_with_scratch(
+                query,
+                K,
+                params,
+                &store,
+                Arc::new(NoFilter),
+                &NoOpMetricsCollector,
+                None,
+                &mut scratch,
+            )
+            .unwrap();
+
+        assert_eq!(top1_id_and_dist(&with_scratch), top1_id_and_dist(&baseline));
     }
 }
