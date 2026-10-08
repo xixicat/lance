@@ -83,7 +83,10 @@ use lance_index::{
     scalar::{FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams},
     vector::{
         ApproxMode, DEFAULT_QUERY_PARALLELISM, Query as VectorQuery,
-        hnsw::builder::HnswBuildParams, ivf::IvfBuildParams, pq::PQBuildParams,
+        diskann::{DiskannBuildParams, DiskannStorageType},
+        hnsw::builder::HnswBuildParams,
+        ivf::IvfBuildParams,
+        pq::PQBuildParams,
         sq::builder::SQBuildParams,
     },
 };
@@ -2549,8 +2552,8 @@ impl Dataset {
             "RTREE" => IndexType::RTree,
             "INVERTED" | "FTS" => IndexType::Inverted,
             "FM" => IndexType::Fm,
-            "IVF_FLAT" | "IVF_PQ" | "IVF_SQ" | "IVF_RQ" | "IVF_HNSW_FLAT" | "IVF_HNSW_PQ"
-            | "IVF_HNSW_SQ" => IndexType::Vector,
+            "IVF_FLAT" | "IVF_PQ" | "IVF_SQ" | "IVF_RQ" | "IVF_DISKANN_RQ" | "IVF_HNSW_FLAT"
+            | "IVF_HNSW_PQ" | "IVF_HNSW_SQ" => IndexType::Vector,
             _ => {
                 return Err(PyValueError::new_err(format!(
                     "Index type '{index_type}' is not supported."
@@ -4954,6 +4957,130 @@ pub fn get_write_params(
     Ok(params)
 }
 
+const DISKANN_PARAM_KEYS: &str = "'r', 'l_build', 'alpha', 'max_backedges', 'num_iterations', \
+     'use_medoid', 'max_occlusion_size', 'prefetch_distance', 'storage'";
+
+fn parse_diskann_build_params(kwargs: Option<&Bound<PyDict>>) -> PyResult<DiskannBuildParams> {
+    let Some(kwargs) = kwargs else {
+        return Ok(DiskannBuildParams::default());
+    };
+    let Some(diskann) = kwargs.get_item("diskann")? else {
+        return Ok(DiskannBuildParams::default());
+    };
+    if diskann.is_none() {
+        return Ok(DiskannBuildParams::default());
+    }
+
+    let items: Vec<(String, Bound<PyAny>)> = if let Ok(d) = diskann.cast::<PyDict>() {
+        d.iter()
+            .map(|(k, v)| k.extract().map(|key| (key, v)))
+            .collect::<PyResult<_>>()?
+    } else if let Ok(obj_dict) = diskann.getattr("__dict__") {
+        let Ok(d) = obj_dict.cast::<PyDict>() else {
+            return Err(PyValueError::new_err(
+                "diskann= must be a dict or object with attributes",
+            ));
+        };
+        d.iter()
+            .filter_map(|(k, v)| {
+                let key: String = match k.extract() {
+                    Ok(key) => key,
+                    Err(err) => return Some(Err(err)),
+                };
+                if key.starts_with('_') {
+                    None
+                } else {
+                    Some(Ok((key, v)))
+                }
+            })
+            .collect::<PyResult<_>>()?
+    } else {
+        return Err(PyValueError::new_err(
+            "diskann= must be a dict or object with attributes",
+        ));
+    };
+
+    let mut r = None;
+    let mut l_build = None;
+    let mut alpha = None;
+    let mut max_backedges = None;
+    let mut num_iterations = None;
+    let mut use_medoid = None;
+    let mut max_occlusion_size = None;
+    let mut prefetch_distance = None;
+    let mut prefetch_distance_set = false;
+    let mut storage = None;
+
+    for (key, value) in items {
+        match key.as_str() {
+            "r" => r = Some(value.extract()?),
+            "l_build" => l_build = Some(value.extract()?),
+            "alpha" => alpha = Some(value.extract()?),
+            "max_backedges" => max_backedges = Some(value.extract()?),
+            "num_iterations" => num_iterations = Some(value.extract()?),
+            "use_medoid" => use_medoid = Some(value.extract()?),
+            "max_occlusion_size" => max_occlusion_size = Some(value.extract()?),
+            "prefetch_distance" => {
+                prefetch_distance = if value.is_none() {
+                    None
+                } else {
+                    Some(value.extract()?)
+                };
+                prefetch_distance_set = true;
+            }
+            "storage" => {
+                let storage_str: String = value.extract()?;
+                storage = Some(match storage_str.to_ascii_lowercase().as_str() {
+                    "memory" => DiskannStorageType::Memory,
+                    "disk" => DiskannStorageType::Disk,
+                    other => {
+                        return Err(PyValueError::new_err(format!(
+                            "unknown diskann storage {other:?}, expected \"memory\" or \"disk\""
+                        )));
+                    }
+                });
+            }
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "unknown diskann parameter '{other}'; expected one of {DISKANN_PARAM_KEYS}"
+                )));
+            }
+        }
+    }
+
+    let mut params = DiskannBuildParams::default();
+    if let Some(r) = r {
+        params = params.with_r(r);
+    }
+    if let Some(l_build) = l_build {
+        params = params.with_l_build(l_build);
+    }
+    if let Some(alpha) = alpha {
+        params = params.with_alpha(alpha);
+    }
+    if let Some(max_backedges) = max_backedges {
+        params = params
+            .with_max_backedges(max_backedges)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    }
+    if let Some(num_iterations) = num_iterations {
+        params = params.with_num_iterations(num_iterations);
+    }
+    if let Some(use_medoid) = use_medoid {
+        params = params.with_use_medoid(use_medoid);
+    }
+    if let Some(max_occlusion_size) = max_occlusion_size {
+        params = params.with_max_occlusion_size(max_occlusion_size);
+    }
+    if prefetch_distance_set {
+        params = params.with_prefetch_distance(prefetch_distance);
+    }
+    if let Some(storage) = storage {
+        params = params.with_storage(storage);
+    }
+    Ok(params)
+}
+
 fn prepare_vector_index_params(
     index_type: &str,
     column_type: &DataType,
@@ -5131,6 +5258,8 @@ fn prepare_vector_index_params(
         }
     }
 
+    let diskann_params = parse_diskann_build_params(kwargs)?;
+
     let mut params = match index_type {
         "IVF_FLAT" => Ok(Box::new(VectorIndexParams::with_ivf_flat_params(
             m_type, ivf_params,
@@ -5146,6 +5275,13 @@ fn prepare_vector_index_params(
 
         "IVF_RQ" => Ok(Box::new(VectorIndexParams::with_ivf_rq_params(
             m_type, ivf_params, rq_params,
+        ))),
+
+        "IVF_DISKANN_RQ" => Ok(Box::new(VectorIndexParams::with_ivf_diskann_rq_params(
+            m_type,
+            ivf_params,
+            diskann_params,
+            rq_params,
         ))),
 
         "IVF_HNSW_FLAT" => Ok(Box::new(VectorIndexParams::ivf_hnsw(

@@ -1353,6 +1353,87 @@ def test_create_ivf_rq_mostly_null():
     assert result.num_rows == 10
 
 
+def test_create_ivf_diskann_rq_index():
+    ds = lance.write_dataset(create_table(nvec=256, ndim=16), "memory://")
+    ds = ds.create_index(
+        "vector",
+        index_type="IVF_DISKANN_RQ",
+        num_partitions=2,
+        num_bits=1,
+        diskann={"r": 16, "l_build": 50},
+    )
+    assert ds.describe_indices()[0].field_names == ["vector"]
+    stats = ds.stats.index_stats("vector_idx")
+    assert stats["index_type"] == "IVF_DISKANN_RQ"
+
+    q = np.random.randn(16).astype(np.float32)
+    result = ds.to_table(
+        nearest={"column": "vector", "q": q, "k": 10},
+    )
+    assert result.num_rows == 10
+
+
+def test_create_ivf_diskann_rq_unknown_diskann_key():
+    ds = lance.write_dataset(create_table(nvec=256, ndim=16), "memory://")
+    with pytest.raises(ValueError, match="unknown diskann"):
+        ds.create_index(
+            "vector",
+            index_type="IVF_DISKANN_RQ",
+            num_partitions=2,
+            num_bits=1,
+            diskann={"r": 16, "l_build": 50, "bogus": 1},
+        )
+
+
+def test_create_ivf_diskann_rq_rejects_uint8_hamming():
+    dim = 128
+    nvec = 64
+    data = np.random.randint(0, 256, (nvec, dim // 8)).tolist()
+    array = pa.array(data, type=pa.list_(pa.uint8(), dim // 8))
+    tbl = pa.Table.from_pydict({"vector": array})
+    ds = lance.write_dataset(tbl, "memory://")
+    with pytest.raises(
+        ValueError,
+        match="IVF_DISKANN_RQ does not support Hamming distance or UInt8",
+    ):
+        ds.create_index(
+            "vector",
+            index_type="IVF_DISKANN_RQ",
+            num_partitions=2,
+            num_bits=1,
+            metric="hamming",
+            diskann={"r": 16, "l_build": 50},
+        )
+
+
+def test_ivf_diskann_rq_append_delta(tmp_path):
+    ds = lance.write_dataset(
+        create_table(nvec=256, ndim=16), tmp_path / "indexed.lance"
+    )
+    ds = ds.create_index(
+        "vector",
+        index_type="IVF_DISKANN_RQ",
+        num_partitions=2,
+        num_bits=1,
+        diskann={"r": 16, "l_build": 50},
+    )
+    assert ds.describe_indices()[0].field_names == ["vector"]
+    stats = ds.stats.index_stats("vector_idx")
+    assert stats["num_indices"] == 1
+
+    extra = create_table(nvec=64, ndim=16)
+    ds = lance.write_dataset(extra, ds.uri, mode="append")
+    ds.optimize.optimize_indices(num_indices_to_merge=0)
+    stats = ds.stats.index_stats("vector_idx")
+    assert stats["num_indices"] == 2
+
+    q = np.random.randn(16).astype(np.float32)
+    result = ds.to_table(
+        nearest={"column": "vector", "q": q, "k": 10},
+    )
+    assert result.num_rows == 10
+
+
 def test_multivec_ann(indexed_multivec_dataset: lance.LanceDataset):
     rng = np.random.default_rng(42)
     query = rng.random((5, 128))

@@ -39,6 +39,7 @@ pub enum SupportedIvfIndexType {
     IvfHnswFlat,
     IvfHnswPq,
     IvfHnswSq,
+    IvfDiskannRq,
 }
 
 impl SupportedIvfIndexType {
@@ -52,6 +53,7 @@ impl SupportedIvfIndexType {
             Self::IvfHnswFlat => "IVF_HNSW_FLAT",
             Self::IvfHnswPq => "IVF_HNSW_PQ",
             Self::IvfHnswSq => "IVF_HNSW_SQ",
+            Self::IvfDiskannRq => "IVF_DISKANN_RQ",
         }
     }
 
@@ -67,6 +69,7 @@ impl SupportedIvfIndexType {
             "IVF_HNSW_FLAT" => Some(Self::IvfHnswFlat),
             "IVF_HNSW_PQ" => Some(Self::IvfHnswPq),
             "IVF_HNSW_SQ" => Some(Self::IvfHnswSq),
+            "IVF_DISKANN_RQ" => Some(Self::IvfDiskannRq),
             _ => None,
         }
     }
@@ -148,4 +151,21 @@ pub async fn write_unified_ivf_and_index_metadata(
     };
     w.add_schema_metadata(INDEX_METADATA_SCHEMA_KEY, serde_json::to_string(&idx_meta)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diskann_rq_index_type_string() {
+        assert_eq!(
+            SupportedIvfIndexType::from_index_type_str("IVF_DISKANN_RQ"),
+            Some(SupportedIvfIndexType::IvfDiskannRq)
+        );
+        assert_eq!(
+            SupportedIvfIndexType::IvfDiskannRq.as_str(),
+            "IVF_DISKANN_RQ"
+        );
+    }
 }

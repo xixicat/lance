@@ -45,6 +45,8 @@ pub const INDEX_METADATA_SCHEMA_KEY: &str = "lance:index";
 pub const VECTOR_INDEX_VERSION: u32 = 1;
 /// Version for IVF_RQ indices.
 pub const IVF_RQ_INDEX_VERSION: u32 = 2;
+/// Version for IVF_DISKANN_RQ indices.
+pub const IVF_DISKANN_RQ_INDEX_VERSION: u32 = 3;
 
 /// The factor of threshold to trigger split / join for vector index.
 ///
@@ -105,7 +107,27 @@ mod tests {
 
     #[test]
     fn test_max_vector_version_tracks_highest_supported() {
-        assert_eq!(IndexType::max_vector_version(), IVF_RQ_INDEX_VERSION);
+        assert_eq!(
+            IndexType::max_vector_version(),
+            IVF_DISKANN_RQ_INDEX_VERSION
+        );
+    }
+
+    #[test]
+    fn test_ivf_diskann_rq_index_type() {
+        assert_eq!(IndexType::IvfDiskannRq as i32, 108);
+        assert_eq!(IndexType::IvfDiskannRq.to_string(), "IVF_DISKANN_RQ");
+        assert_eq!(
+            IndexType::try_from("IVF_DISKANN_RQ").unwrap(),
+            IndexType::IvfDiskannRq
+        );
+        assert!(IndexType::IvfDiskannRq.is_vector());
+        assert_eq!(IndexType::IvfDiskannRq.version(), 3);
+        assert_eq!(IndexType::IvfDiskannRq.target_partition_size(), 1 << 20);
+        assert_eq!(
+            IndexType::max_vector_version(),
+            IVF_DISKANN_RQ_INDEX_VERSION
+        );
     }
 
     #[test]
@@ -136,6 +158,7 @@ mod tests {
             IndexType::IvfHnswPq,
             IndexType::IvfHnswFlat,
             IndexType::IvfRq,
+            IndexType::IvfDiskannRq,
         ];
 
         for index_type in all {
@@ -177,6 +200,7 @@ mod tests {
             ("IVF_SQ", IndexType::IvfSq),
             ("IVF_PQ", IndexType::IvfPq),
             ("IVF_RQ", IndexType::IvfRq),
+            ("IVF_DISKANN_RQ", IndexType::IvfDiskannRq),
             ("IVF_HNSW_FLAT", IndexType::IvfHnswFlat),
             ("IVF_HNSW_SQ", IndexType::IvfHnswSq),
             ("IVF_HNSW_PQ", IndexType::IvfHnswPq),

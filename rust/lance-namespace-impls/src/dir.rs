@@ -31,6 +31,7 @@ use lance_index::scalar::{
 };
 use lance_index::vector::{
     bq::{RABIT_MAX_NUM_BITS, RABIT_MIN_NUM_BITS, RQBuildParams, validate_supported_rq_num_bits},
+    diskann::DiskannBuildParams,
     hnsw::builder::HnswBuildParams,
     ivf::IvfBuildParams,
     pq::PQBuildParams,
@@ -2345,6 +2346,7 @@ impl DirectoryNamespace {
             "IVF_FLAT" => Ok(IndexType::IvfFlat),
             "IVF_SQ" => Ok(IndexType::IvfSq),
             "IVF_RQ" => Ok(IndexType::IvfRq),
+            "IVF_DISKANN_RQ" => Ok(IndexType::IvfDiskannRq),
             "IVF_HNSW_FLAT" => Ok(IndexType::IvfHnswFlat),
             "IVF_HNSW_SQ" => Ok(IndexType::IvfHnswSq),
             "IVF_HNSW_PQ" => Ok(IndexType::IvfHnswPq),
@@ -2458,7 +2460,7 @@ impl DirectoryNamespace {
                     SQBuildParams::default(),
                 ),
             },
-            IndexType::IvfRq => {
+            IndexType::IvfRq | IndexType::IvfDiskannRq => {
                 let rq_params = if let Some(requested_num_bits) = request.num_bits {
                     let invalid_num_bits = || NamespaceError::InvalidInput {
                         message: format!(
@@ -2473,14 +2475,22 @@ impl DirectoryNamespace {
                 } else {
                     RQBuildParams::default()
                 };
-                DirectoryIndexParams::Vector {
-                    index_type,
-                    params: VectorIndexParams::with_ivf_rq_params(
-                        Self::parse_metric_type(request.distance_type.as_deref())?,
+                let metric_type = Self::parse_metric_type(request.distance_type.as_deref())?;
+                let params = if index_type == IndexType::IvfDiskannRq {
+                    VectorIndexParams::with_ivf_diskann_rq_params(
+                        metric_type,
+                        IvfBuildParams::default(),
+                        DiskannBuildParams::default(),
+                        rq_params,
+                    )
+                } else {
+                    VectorIndexParams::with_ivf_rq_params(
+                        metric_type,
                         IvfBuildParams::default(),
                         rq_params,
-                    ),
-                }
+                    )
+                };
+                DirectoryIndexParams::Vector { index_type, params }
             }
             IndexType::IvfHnswFlat => DirectoryIndexParams::Vector {
                 index_type,
@@ -6304,6 +6314,25 @@ mod tests {
         // An FtsQuery with no variant set is rejected rather than silently ignored.
         let empty = lance_namespace::models::FtsQuery::new();
         assert!(build_engine_fts_query(&empty).is_err());
+    }
+
+    #[test]
+    fn test_build_index_params_ivf_diskann_rq() {
+        use lance_namespace::models::CreateTableIndexRequest;
+
+        let request =
+            CreateTableIndexRequest::new("vector".to_string(), "IVF_DISKANN_RQ".to_string());
+        let params = DirectoryNamespace::build_index_params(&request).unwrap();
+        match params {
+            DirectoryIndexParams::Vector {
+                index_type,
+                params: vector_params,
+            } => {
+                assert_eq!(index_type, IndexType::IvfDiskannRq);
+                assert_eq!(vector_params.index_type(), IndexType::IvfDiskannRq);
+            }
+            other => panic!("expected Vector params, got {:?}", other.index_type()),
+        }
     }
     use lance::dataset::Dataset;
     use lance::index::DatasetIndexExt;

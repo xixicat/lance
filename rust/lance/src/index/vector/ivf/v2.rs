@@ -50,6 +50,7 @@ use lance_index::vector::bq::builder::RabitQuantizer;
 use lance_index::vector::bq::ex_dot::{blocked_ex_code_bytes, padded_query_len};
 use lance_index::vector::bq::rabit_ex_bits;
 use lance_index::vector::bq::storage::{RabitQueryEstimator, SEGMENT_NUM_CODES};
+use lance_index::vector::diskann::Vamana;
 use lance_index::vector::flat::index::{FlatBinQuantizer, FlatIndex, FlatQuantizer};
 use lance_index::vector::graph::OrderedNode;
 use lance_index::vector::hnsw::HNSW;
@@ -464,6 +465,16 @@ impl<Q: Quantization + 'static> IvfStateEntry for IvfIndexState<Q> {
                 }
                 SubIndexType::Hnsw => {
                     reconstruct_typed::<HNSW, Q>(
+                        self,
+                        object_store,
+                        file_metadata_cache,
+                        index_cache,
+                        frag_reuse_index,
+                    )
+                    .await
+                }
+                SubIndexType::Diskann => {
+                    reconstruct_typed::<Vamana, Q>(
                         self,
                         object_store,
                         file_metadata_cache,
@@ -1431,6 +1442,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> Index for IVFIndex<S, 
             (SubIndexType::Hnsw, QuantizationType::Scalar) => IndexType::IvfHnswSq,
             (SubIndexType::Hnsw, QuantizationType::Flat)
             | (SubIndexType::Hnsw, QuantizationType::FlatBin) => IndexType::IvfHnswFlat,
+            (SubIndexType::Diskann, QuantizationType::Rabit) => IndexType::IvfDiskannRq,
             (sub_index_type, quantization_type) => {
                 unimplemented!(
                     "unsupported index type: {}, {}",
@@ -2020,6 +2032,7 @@ pub type IvfFlatIndex = IVFIndex<FlatIndex, FlatQuantizer>;
 pub type IvfPq = IVFIndex<FlatIndex, ProductQuantizer>;
 pub type IvfHnswSqIndex = IVFIndex<HNSW, ScalarQuantizer>;
 pub type IvfHnswPqIndex = IVFIndex<HNSW, ProductQuantizer>;
+pub type IvfDiskannRqIndex = IVFIndex<Vamana, RabitQuantizer>;
 
 async fn reconstruct_typed<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
     state: &IvfIndexState<Q>,
@@ -2105,9 +2118,9 @@ mod tests {
     use arrow::{array::AsArray, datatypes::Float32Type};
     use arrow_array::{
         Array, ArrayRef, ArrowPrimitiveType, FixedSizeListArray, Float32Array, Int64Array,
-        ListArray, PrimitiveArray, RecordBatch, RecordBatchIterator, UInt64Array,
+        ListArray, PrimitiveArray, RecordBatch, RecordBatchIterator, UInt64Array, make_array,
     };
-    use arrow_buffer::OffsetBuffer;
+    use arrow_buffer::{NullBuffer, OffsetBuffer};
     use arrow_schema::{DataType, Field, Schema, SchemaRef};
     use itertools::Itertools;
     use lance_arrow::FixedSizeListArrayExt;
@@ -2137,8 +2150,9 @@ mod tests {
     };
     use lance_core::cache::{CacheBackend, CacheCodecImpl, LanceCache, WeakLanceCache};
     use lance_core::deepsize::DeepSizeOf;
+    use lance_core::utils::row_addr_remap::RowAddrRemap;
     use lance_core::utils::tempfile::TempStrDir;
-    use lance_core::{ROW_ID, Result};
+    use lance_core::{Error, ROW_ID, Result};
     use lance_datagen::{Dimension, RowCount, Seed, array, gen_batch};
     use lance_encoding::decoder::DecoderPlugins;
     use lance_file::reader::{FileReader, FileReaderOptions};
@@ -2147,6 +2161,7 @@ mod tests {
     use lance_index::prefilter::PreFilter;
     use lance_index::progress::IndexBuildProgress;
     use lance_index::vector::DIST_COL;
+    use lance_index::vector::diskann::{DiskannBuildParams, Vamana};
     use lance_index::vector::flat::index::{FlatIndex, FlatQuantizer};
     use lance_index::vector::flat::storage::FlatFloatStorage;
     use lance_index::vector::hnsw::HNSW;
@@ -5190,6 +5205,258 @@ mod tests {
         assert_rq_rotation_type(&dataset, rotation_type).await;
     }
 
+    /// 5-bit RQ matches `test_build_ivf_rq`. Raise `nbits` / `ef` (`l_search`) / `r`
+    /// before lowering any recall threshold; never use 0.5.
+    fn ivf_diskann_rq_params(nlist: usize, distance_type: DistanceType) -> VectorIndexParams {
+        VectorIndexParams::with_ivf_diskann_rq_params(
+            distance_type,
+            IvfBuildParams::new(nlist),
+            DiskannBuildParams::default(),
+            RQBuildParams::with_rotation_type(5, RQRotationType::Fast),
+        )
+    }
+
+    async fn generate_multifragment_dataset(test_uri: &str) -> (Dataset, Arc<FixedSizeListArray>) {
+        let (batch, schema) = generate_batch::<Float32Type>(NUM_ROWS, None, 0.0..1.0, false);
+        let vectors = batch.column_by_name("vector").unwrap().clone();
+        let half = NUM_ROWS / 2;
+        let batch1 = batch.slice(0, half);
+        let batch2 = batch.slice(half, NUM_ROWS - half);
+        let batches = RecordBatchIterator::new(vec![batch1, batch2].into_iter().map(Ok), schema);
+        let dataset = Dataset::write(
+            batches,
+            test_uri,
+            Some(WriteParams {
+                mode: crate::dataset::WriteMode::Overwrite,
+                max_rows_per_file: half,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            dataset.get_fragments().len() >= 2,
+            "expected multi-fragment write, got {}",
+            dataset.get_fragments().len()
+        );
+        (dataset, Arc::new(vectors.as_fixed_size_list().clone()))
+    }
+
+    async fn assert_diskann_recall<T: ArrowPrimitiveType>(
+        params: &VectorIndexParams,
+        nlist: usize,
+        recall_requirement: f32,
+        dataset: &Dataset,
+        vectors: &FixedSizeListArray,
+        k: usize,
+        ef: usize,
+    ) {
+        let query = vectors.value(0);
+        let result = dataset
+            .scan()
+            .nearest("vector", query.as_primitive::<T>(), k)
+            .unwrap()
+            .nprobes(nlist)
+            .ef(ef)
+            .with_row_id()
+            .try_into_batch()
+            .await
+            .unwrap();
+
+        let row_ids = result[ROW_ID]
+            .as_primitive::<UInt64Type>()
+            .values()
+            .iter()
+            .copied()
+            .collect::<HashSet<_>>();
+        assert_eq!(
+            row_ids.len(),
+            k,
+            "expected {k} neighbors, got {}",
+            row_ids.len()
+        );
+
+        let gt = ground_truth(dataset, "vector", &query, k, params.metric_type).await;
+        let recall = row_ids.intersection(&gt).count() as f32 / k as f32;
+        assert_ge!(
+            recall,
+            recall_requirement,
+            "IVF_DISKANN_RQ {:?} recall@{k}={recall} (ef={ef}, nlist={nlist})",
+            params.metric_type,
+        );
+    }
+
+    #[rstest]
+    #[case(4, DistanceType::L2, 0.9)]
+    #[case(4, DistanceType::Cosine, 0.9)]
+    #[case(4, DistanceType::Dot, 0.85)]
+    #[tokio::test]
+    async fn test_ivf_diskann_rq_recall_and_append(
+        #[case] nlist: usize,
+        #[case] distance_type: DistanceType,
+        #[case] recall_requirement: f32,
+    ) {
+        let test_dir = TempStrDir::default();
+        let test_uri = test_dir.as_str();
+        let (mut dataset, vectors) = generate_multifragment_dataset(test_uri).await;
+        let params = ivf_diskann_rq_params(nlist, distance_type);
+
+        dataset
+            .create_index(&["vector"], IndexType::Vector, None, &params, true)
+            .await
+            .unwrap();
+
+        // Default DiskANN l_search is k+k/2; raise ef so greedy search covers a
+        // full ~nlist partition (~128 rows) before considering a lower threshold.
+        const K: usize = 10;
+        const EF: usize = 128;
+        assert_diskann_recall::<Float32Type>(
+            &params,
+            nlist,
+            recall_requirement,
+            &dataset,
+            &vectors,
+            K,
+            EF,
+        )
+        .await;
+
+        append_dataset::<Float32Type>(&mut dataset, 64, 0.0..1.0).await;
+        dataset
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        let indices_after_append = dataset.load_indices().await.unwrap();
+        assert_eq!(
+            indices_after_append.len(),
+            2,
+            "Expected append optimize to create one delta index"
+        );
+
+        assert_diskann_recall::<Float32Type>(
+            &params,
+            nlist,
+            recall_requirement,
+            &dataset,
+            &vectors,
+            K,
+            EF,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_ivf_diskann_rq_null_vectors() {
+        const NULL_COUNT: usize = 4;
+        let test_dir = TempStrDir::default();
+        let test_uri = test_dir.as_str();
+        let (batch, schema) = generate_batch::<Float32Type>(NUM_ROWS, None, 0.0..1.0, false);
+        let nulls = NullBuffer::from(
+            (0..NUM_ROWS)
+                .map(|i| i >= NULL_COUNT)
+                .collect::<Vec<bool>>(),
+        );
+        let vector = make_array(
+            batch["vector"]
+                .to_data()
+                .into_builder()
+                .nulls(Some(nulls))
+                .build()
+                .unwrap(),
+        );
+        let batch = RecordBatch::try_new(schema.clone(), vec![batch["id"].clone(), vector.clone()])
+            .unwrap();
+        let vectors = Arc::new(vector.as_fixed_size_list().clone());
+        let batches = RecordBatchIterator::new(vec![batch].into_iter().map(Ok), schema);
+        let mut dataset = Dataset::write(
+            batches,
+            test_uri,
+            Some(WriteParams {
+                mode: crate::dataset::WriteMode::Overwrite,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let params = ivf_diskann_rq_params(4, DistanceType::L2);
+        dataset
+            .create_index(&["vector"], IndexType::Vector, None, &params, true)
+            .await
+            .unwrap();
+
+        let query = vectors.value(NULL_COUNT);
+        let result = dataset
+            .scan()
+            .nearest("vector", query.as_primitive::<Float32Type>(), 10)
+            .unwrap()
+            .nprobes(4)
+            .ef(128)
+            .with_row_id()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(result.num_rows(), 10);
+        assert_eq!(result["vector"].logical_null_count(), 0);
+    }
+
+    #[test]
+    fn test_ivf_diskann_rq_remap_size_change_not_supported() {
+        const N: usize = 32;
+        let data = generate_random_array(N * DIM);
+        let fsl = FixedSizeListArray::try_new_from_values(data, DIM as i32).unwrap();
+        let store = FlatFloatStorage::new(fsl, DistanceType::L2);
+        let vamana = Vamana::index_vectors(&store, DiskannBuildParams::default()).unwrap();
+
+        let small_data = generate_random_array((N / 2) * DIM);
+        let small_fsl = FixedSizeListArray::try_new_from_values(small_data, DIM as i32).unwrap();
+        let small_store = FlatFloatStorage::new(small_fsl, DistanceType::L2);
+        let err = vamana
+            .remap(&RowAddrRemap::empty(), &small_store)
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::NotSupported { .. }),
+            "expected NotSupported, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_legacy_stage_diskann_open_error() {
+        use crate::index::pb::vector_index_stage::Stage;
+        use crate::index::vector::open_vector_index;
+        use object_store::path::Path;
+
+        let test_dir = TempStrDir::default();
+        let (dataset, _) = generate_test_dataset::<Float32Type>(test_dir.as_str(), 0.0..1.0).await;
+
+        let store = ObjectStore::memory();
+        let path = Path::from("dummy");
+        store.put(&path, b"x").await.unwrap();
+        let reader = store.open(&path).await.unwrap();
+
+        let vec_idx = lance_index::pb::VectorIndex {
+            stages: vec![lance_index::pb::VectorIndexStage {
+                stage: Some(Stage::Diskann(lance_index::pb::DiskAnn::default())),
+            }],
+            ..Default::default()
+        };
+
+        let err = open_vector_index(
+            Arc::new(dataset),
+            &Uuid::nil(),
+            &vec_idx,
+            Arc::from(reader),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("DiskANN support is removed from Lance."),
+            "expected exact legacy DiskANN removal message, got {err}"
+        );
+    }
+
     #[rstest]
     #[case(4, DistanceType::L2, 0.9)]
     #[case(4, DistanceType::Cosine, 0.9)]
@@ -5742,6 +6009,7 @@ mod tests {
 
             let sub_index = match index_type {
                 IndexType::IvfHnswPq | IndexType::IvfHnswSq => "HNSW",
+                IndexType::IvfDiskannRq => "DISKANN",
                 IndexType::IvfPq => "PQ",
                 _ => "FLAT",
             };

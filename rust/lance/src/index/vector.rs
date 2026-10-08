@@ -47,6 +47,7 @@ use lance_index::vector::v3::shuffler::{Shuffler, create_ivf_shuffler};
 use lance_index::vector::v3::subindex::SubIndexType;
 use lance_index::vector::{
     VectorIndex,
+    diskann::{DiskannBuildParams, Vamana},
     hnsw::{
         builder::HnswBuildParams,
         index::{HNSWIndex, HNSWIndexOptions},
@@ -231,6 +232,7 @@ impl<'a> LogicalIvfView<'a> {
 pub enum StageParams {
     Ivf(IvfBuildParams),
     Hnsw(HnswBuildParams),
+    Diskann(DiskannBuildParams),
     PQ(PQBuildParams),
     SQ(SQBuildParams),
     RQ(RQBuildParams),
@@ -479,6 +481,28 @@ impl VectorIndexParams {
         }
     }
 
+    /// Create index parameters with `IVF`, `DiskANN` and `RQ` parameters.
+    /// This is used for `IVF_DISKANN_RQ` index.
+    pub fn with_ivf_diskann_rq_params(
+        metric_type: MetricType,
+        ivf: IvfBuildParams,
+        diskann: DiskannBuildParams,
+        rq: RQBuildParams,
+    ) -> Self {
+        let stages = vec![
+            StageParams::Ivf(ivf),
+            StageParams::Diskann(diskann),
+            StageParams::RQ(rq),
+        ];
+        Self {
+            stages,
+            metric_type,
+            version: IndexFileVersion::V3,
+            skip_transpose: false,
+            runtime_hints: HashMap::new(),
+        }
+    }
+
     pub fn index_type(&self) -> IndexType {
         let len = self.stages.len();
         match (len, self.stages.get(1), self.stages.last()) {
@@ -490,6 +514,7 @@ impl VectorIndexParams {
             (2, _, Some(StageParams::Hnsw(_))) => IndexType::IvfHnswFlat,
             (3, Some(StageParams::Hnsw(_)), Some(StageParams::PQ(_))) => IndexType::IvfHnswPq,
             (3, Some(StageParams::Hnsw(_)), Some(StageParams::SQ(_))) => IndexType::IvfHnswSq,
+            (3, Some(StageParams::Diskann(_)), Some(StageParams::RQ(_))) => IndexType::IvfDiskannRq,
             _ => IndexType::Vector,
         }
     }
@@ -550,7 +575,7 @@ async fn prepare_vector_segment_build(
     }
 
     let index_type = params.index_type();
-    if index_type == IndexType::IvfRq {
+    if matches!(index_type, IndexType::IvfRq | IndexType::IvfDiskannRq) {
         let Some(StageParams::RQ(rq_params)) = stages.last() else {
             return Err(Error::index(format!(
                 "{mode}: invalid stages: {:?}",
@@ -944,6 +969,45 @@ pub(crate) async fn build_distributed_vector_index(
             return Ok((segment_uuid, summary.files));
         }
 
+        IndexType::IvfDiskannRq => {
+            reject_diskann_binary_input(&element_type, params.metric_type)?;
+            let StageParams::Diskann(diskann_params) = &stages[1] else {
+                return Err(Error::index(format!(
+                    "Build Distributed Vector Index: invalid stages: {:?}",
+                    stages
+                )));
+            };
+            let StageParams::RQ(rq_params) = &stages[2] else {
+                return Err(Error::index(format!(
+                    "Build Distributed Vector Index: invalid stages: {:?}",
+                    stages
+                )));
+            };
+
+            let ivf_model = make_ivf_model();
+
+            let summary = IvfIndexBuilder::<Vamana, RabitQuantizer>::new(
+                filtered_dataset,
+                column.to_owned(),
+                index_dir.clone(),
+                params.metric_type,
+                shuffler,
+                Some(ivf_params),
+                Some(rq_params.clone()),
+                diskann_params.clone(),
+                frag_reuse_index,
+            )?
+            .with_ivf(ivf_model)
+            // For distributed shards, keep RQ codes in row-major layout.
+            // A single packing pass is performed in the distributed merge stage.
+            .with_transpose(false)
+            .with_fragment_filter(fragment_filter)
+            .with_progress(progress.clone())
+            .build()
+            .await?;
+            return Ok((segment_uuid, summary.files));
+        }
+
         _ => {
             return Err(Error::index(format!(
                 "Build Distributed Vector Index: invalid index type: {:?}",
@@ -1174,6 +1238,37 @@ async fn build_vector_index_impl(
                 .await?;
             Ok(summary.files)
         }
+        IndexType::IvfDiskannRq => {
+            reject_diskann_binary_input(&element_type, params.metric_type)?;
+            let StageParams::Diskann(diskann_params) = &stages[1] else {
+                return Err(Error::index(format!(
+                    "Build Vector Index: invalid stages: {:?}",
+                    stages
+                )));
+            };
+            let StageParams::RQ(rq_params) = &stages[2] else {
+                return Err(Error::index(format!(
+                    "Build Vector Index: invalid stages: {:?}",
+                    stages
+                )));
+            };
+            let summary = IvfIndexBuilder::<Vamana, RabitQuantizer>::new(
+                dataset.clone(),
+                column.to_owned(),
+                dataset.indices_dir().clone().join(uuid.to_string()),
+                params.metric_type,
+                shuffler,
+                Some(ivf_params),
+                Some(rq_params.clone()),
+                diskann_params.clone(),
+                frag_reuse_index,
+            )?
+            .with_optional_fragment_filter(fragment_ids)
+            .with_progress(progress.clone())
+            .build()
+            .await?;
+            Ok(summary.files)
+        }
         IndexType::IvfHnswFlat => {
             let StageParams::Hnsw(hnsw_params) = &stages[1] else {
                 return Err(Error::index(format!(
@@ -1314,7 +1409,7 @@ pub(crate) async fn build_vector_index_incremental(
         )));
     };
 
-    let (vector_type, _) = get_vector_type(dataset.schema(), column)?;
+    let (vector_type, element_type) = get_vector_type(dataset.schema(), column)?;
     if let DataType::List(_) = vector_type
         && params.metric_type != DistanceType::Cosine
     {
@@ -1542,6 +1637,36 @@ pub(crate) async fn build_vector_index_incremental(
                     ));
                 }
             }
+        }
+        (SubIndexType::Diskann, QuantizationType::Rabit) => {
+            reject_diskann_binary_input(&element_type, params.metric_type)?;
+            let StageParams::Diskann(diskann_params) = &stages[1] else {
+                return Err(Error::index(format!(
+                    "Build Vector Index: DiskANN index missing DiskANN params in stages: {:?}",
+                    stages
+                )));
+            };
+            let summary = IvfIndexBuilder::<Vamana, RabitQuantizer>::new_incremental(
+                dataset.clone(),
+                column.to_owned(),
+                index_dir,
+                params.metric_type,
+                shuffler,
+                diskann_params.clone(),
+                frag_reuse_index,
+                OptimizeOptions::append(),
+            )?
+            .with_ivf(ivf_model)
+            .with_quantizer(quantizer.try_into()?)
+            .with_progress(progress.clone())
+            .build()
+            .await?;
+            return Ok(summary);
+        }
+        (SubIndexType::Diskann, _) => {
+            return Err(Error::index(
+                "Only Rabit quantization is supported for DiskANN index".to_string(),
+            ));
         }
     }
 }
@@ -1917,6 +2042,22 @@ pub async fn initialize_vector_index(
                 }
             }
         }
+        (SubIndexType::Diskann, QuantizationType::Rabit) => {
+            let diskann_params = derive_diskann_params(source_vector_index.as_ref());
+            let rabit_quantizer: RabitQuantizer = quantizer.try_into()?;
+            let rabit_params = derive_rabit_params(&rabit_quantizer);
+            VectorIndexParams::with_ivf_diskann_rq_params(
+                metric_type,
+                ivf_params,
+                diskann_params,
+                rabit_params,
+            )
+        }
+        (SubIndexType::Diskann, _) => {
+            return Err(Error::index(
+                "Only Rabit quantization is supported for DiskANN index".to_string(),
+            ));
+        }
     };
 
     let new_uuid = Uuid::new_v4();
@@ -2080,6 +2221,30 @@ pub(crate) fn derive_hnsw_params(source_index: &dyn VectorIndex) -> HnswBuildPar
     default_params
 }
 
+fn reject_diskann_binary_input(element_type: &DataType, metric_type: DistanceType) -> Result<()> {
+    if *element_type == DataType::UInt8 || metric_type == DistanceType::Hamming {
+        return Err(Error::invalid_input(
+            "IVF_DISKANN_RQ does not support Hamming distance or UInt8 (binary) vectors"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Extract DiskANN build parameters from the source vector index statistics.
+/// Returns default parameters if extraction fails.
+pub(crate) fn derive_diskann_params(source_index: &dyn VectorIndex) -> DiskannBuildParams {
+    let Ok(stats) = source_index.statistics() else {
+        return DiskannBuildParams::default();
+    };
+
+    let Some(params) = stats.get("sub_index").and_then(|sub| sub.get("params")) else {
+        return DiskannBuildParams::default();
+    };
+
+    serde_json::from_value(params.clone()).unwrap_or_default()
+}
+
 fn vector_index_type(index: &dyn VectorIndex) -> IndexType {
     match index.sub_index_type() {
         (SubIndexType::Flat, QuantizationType::Flat | QuantizationType::FlatBin) => {
@@ -2094,6 +2259,8 @@ fn vector_index_type(index: &dyn VectorIndex) -> IndexType {
         (SubIndexType::Hnsw, QuantizationType::Product) => IndexType::IvfHnswPq,
         (SubIndexType::Hnsw, QuantizationType::Scalar) => IndexType::IvfHnswSq,
         (SubIndexType::Hnsw, QuantizationType::Rabit) => IndexType::Vector,
+        (SubIndexType::Diskann, QuantizationType::Rabit) => IndexType::IvfDiskannRq,
+        (SubIndexType::Diskann, _) => IndexType::Vector,
     }
 }
 
@@ -2179,6 +2346,20 @@ pub(crate) fn fresh_vector_segment_params(
                     .to_string(),
             ));
         }
+        (SubIndexType::Diskann, QuantizationType::Rabit) => {
+            let quantizer: RabitQuantizer = quantizer.try_into()?;
+            VectorIndexParams::with_ivf_diskann_rq_params(
+                metric_type,
+                ivf_params,
+                derive_diskann_params(index),
+                derive_rabit_params(&quantizer),
+            )
+        }
+        (SubIndexType::Diskann, _) => {
+            return Err(Error::index(
+                "Only Rabit quantization is supported for DiskANN index".to_string(),
+            ));
+        }
     })
 }
 
@@ -2195,6 +2376,7 @@ mod tests {
     use lance_datagen::{BatchCount, RowCount, array};
     use lance_file::writer::FileWriterOptions;
     use lance_index::metrics::NoOpMetricsCollector;
+    use lance_index::vector::diskann::DiskannBuildParams;
     use lance_linalg::distance::MetricType;
 
     /// `open_index_file` skips the HEAD when the size is known and still falls
@@ -3897,5 +4079,48 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(results.num_rows(), 5, "Should return 5 nearest neighbors");
+    }
+
+    #[test]
+    fn ivf_diskann_rq_index_type() {
+        let p = VectorIndexParams::with_ivf_diskann_rq_params(
+            MetricType::L2,
+            IvfBuildParams::default(),
+            DiskannBuildParams::default(),
+            RQBuildParams::default(),
+        );
+        assert_eq!(p.index_type(), IndexType::IvfDiskannRq);
+    }
+
+    #[tokio::test]
+    async fn ivf_diskann_rq_rejects_uint8_hamming() {
+        use arrow_array::types::UInt8Type;
+
+        let test_dir = TempStrDir::default();
+        let uri = test_dir.as_str();
+        let reader = lance_datagen::gen_batch()
+            .col("vector", array::rand_vec::<UInt8Type>(32.into()))
+            .into_reader_rows(RowCount::from(16), BatchCount::from(1));
+        let mut dataset = Dataset::write(reader, uri, None).await.unwrap();
+
+        let params = VectorIndexParams::with_ivf_diskann_rq_params(
+            MetricType::Hamming,
+            IvfBuildParams::default(),
+            DiskannBuildParams::default(),
+            RQBuildParams::default(),
+        );
+        let err = dataset
+            .create_index(&["vector"], IndexType::Vector, None, &params, false)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput { .. }),
+            "expected InvalidInput, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Hamming") || msg.contains("UInt8"),
+            "error should mention Hamming or UInt8, got {msg}"
+        );
     }
 }
