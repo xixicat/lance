@@ -82,6 +82,7 @@ notebooks/image_data/data
 benchmarks/sift/sift
 benchmarks/sift/sift.lance
 benchmarks/sift/lance_ivf*.csv
+benchmarks/sift/data/
 **/sift.tar.gz
 
 wheelhouse

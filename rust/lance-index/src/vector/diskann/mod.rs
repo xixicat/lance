@@ -2,15 +2,20 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 pub mod builder;
+pub mod disk;
 pub mod graph;
+pub mod layout;
 pub mod online;
 pub mod params;
 pub mod prune;
+pub mod reorder;
 pub mod search;
 pub mod storage;
 
+pub use disk::{DiskPlacement, DiskSectorImage, SharedDiskImage};
+
 pub use builder::Vamana;
-pub use params::{DiskannBuildParams, DiskannQueryParams, DiskannStorageType};
+pub use params::{DiskannBuildParams, DiskannPageOrder, DiskannQueryParams, DiskannStorageType};
 
 use arrow_schema::{DataType, Field};
 use std::sync::LazyLock;

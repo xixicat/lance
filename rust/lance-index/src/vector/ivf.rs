@@ -6,11 +6,15 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use arrow_array::cast::AsArray;
+use arrow_array::types::Float32Type;
 use arrow_array::{Array, FixedSizeListArray, Float32Array, RecordBatch, UInt32Array};
+use arrow_schema::DataType;
 
 pub use builder::IvfBuildParams;
-use lance_core::Result;
-use lance_linalg::distance::{DistanceType, MetricType};
+use lance_arrow::RecordBatchExt;
+use lance_core::{Error, ROW_ID, Result};
+use lance_linalg::distance::{DistanceType, MetricType, dot_distance, l2_distance};
 use tracing::instrument;
 
 use crate::vector::bq::builder::RabitQuantizer;
@@ -26,7 +30,7 @@ use super::residual::ResidualTransform;
 use super::sq::ScalarQuantizer;
 use super::sq::transform::SQTransformer;
 use super::transform::KeepFiniteVectors;
-use super::{PART_ID_COLUMN, PQ_CODE_COLUMN, SQ_CODE_COLUMN};
+use super::{CENTROID_DIST_FIELD, PART_ID_COLUMN, PART_ID_FIELD, PQ_CODE_COLUMN, SQ_CODE_COLUMN};
 use super::{quantizer::Quantizer, residual::compute_residual};
 
 pub mod builder;
@@ -109,6 +113,121 @@ pub fn new_ivf_transformer_with_quantizer_keep_residual(
             keep_residual_vector,
         ),
     }
+}
+
+/// Quantize vectors that already belong to `partition_id`.
+///
+/// Disk merge rebuilds each old partition against the centroid it was stored
+/// with. Nearest-centroid assignment would leave residuals for a different
+/// partition than search subtracts.
+pub fn transform_assigned_rq_partition(
+    centroids: &FixedSizeListArray,
+    metric_type: MetricType,
+    vector_column: &str,
+    rq: RabitQuantizer,
+    partition_id: u32,
+    batch: &RecordBatch,
+) -> Result<RecordBatch> {
+    if batch.num_rows() == 0 {
+        return Ok(batch.clone());
+    }
+    let mut batch = super::transform::Flatten::new(vector_column).transform(batch)?;
+    let distance_type = if metric_type == MetricType::Cosine {
+        batch = super::transform::NormalizeTransformer::new(vector_column).transform(&batch)?;
+        MetricType::L2
+    } else {
+        metric_type
+    };
+    batch = KeepFiniteVectors::new(vector_column).transform(&batch)?;
+    if batch.num_rows() == 0 {
+        return Ok(batch);
+    }
+    if partition_id as usize >= centroids.len() {
+        return Err(Error::invalid_input(format!(
+            "partition {partition_id} is outside {} centroids",
+            centroids.len()
+        )));
+    }
+    if centroids.value_type() != DataType::Float32 {
+        return Err(Error::invalid_input(format!(
+            "rebuilding IVF_DISKANN_RQ expects float32 centroids, got {}",
+            centroids.value_type()
+        )));
+    }
+    let dists = {
+        let vectors = batch
+            .column_by_name(vector_column)
+            .ok_or_else(|| {
+                Error::index(format!(
+                    "column {vector_column} not found while rebuilding partition {partition_id}"
+                ))
+            })?
+            .as_fixed_size_list();
+        let centroid_values = centroids.value(partition_id as usize);
+        let centroid = centroid_values.as_primitive::<Float32Type>().values();
+        distances_to_centroid(vectors, centroid, distance_type)?
+    };
+    let part_ids = UInt32Array::from(vec![partition_id; batch.num_rows()]);
+    batch = batch
+        .try_with_column(PART_ID_FIELD.clone(), Arc::new(part_ids))?
+        .try_with_column(CENTROID_DIST_FIELD.clone(), Arc::new(dists))?;
+    batch = ResidualTransform::new(centroids.clone(), PART_ID_COLUMN, vector_column)
+        .transform(&batch)?;
+    batch = RQTransformer::new(rq, distance_type, centroids.clone(), vector_column)?
+        .with_keep_residual_vector(true)
+        .transform(&batch)?;
+    if batch.column_by_name(PART_ID_COLUMN).is_some() {
+        batch = batch.drop_column(PART_ID_COLUMN)?;
+    }
+    // Shuffle output is `_rowid`, residual vector, then RQ columns. Rebuild
+    // batches are concatenated with those, so the field order has to match.
+    let row_id_idx = batch.schema().index_of(ROW_ID)?;
+    let vector_idx = batch.schema().index_of(vector_column)?;
+    let mut projection = Vec::with_capacity(batch.num_columns());
+    projection.push(row_id_idx);
+    projection.push(vector_idx);
+    for idx in 0..batch.num_columns() {
+        if idx != row_id_idx && idx != vector_idx {
+            projection.push(idx);
+        }
+    }
+    Ok(batch.project(&projection)?)
+}
+
+fn distances_to_centroid(
+    vectors: &FixedSizeListArray,
+    centroid: &[f32],
+    distance_type: DistanceType,
+) -> Result<Float32Array> {
+    if vectors.value_type() != DataType::Float32 {
+        return Err(Error::invalid_input(format!(
+            "rebuilding IVF_DISKANN_RQ expects float32 vectors, got {}",
+            vectors.value_type()
+        )));
+    }
+    if vectors.value_length() as usize != centroid.len() {
+        return Err(Error::invalid_input(format!(
+            "vector dimension {} does not match centroid dimension {}",
+            vectors.value_length(),
+            centroid.len()
+        )));
+    }
+    let mut dists = Vec::with_capacity(vectors.len());
+    for row in 0..vectors.len() {
+        let values = vectors.value(row);
+        let values = values.as_primitive::<Float32Type>();
+        let distance = match distance_type {
+            DistanceType::L2 => l2_distance(values.values(), centroid),
+            DistanceType::Dot => dot_distance(values.values(), centroid),
+            other => {
+                return Err(Error::invalid_input(format!(
+                    "rebuilding IVF_DISKANN_RQ does not support distance type {other}"
+                )));
+            }
+        };
+        dists.push(distance);
+    }
+    Ok(Float32Array::from(dists))
 }
 
 /// IVF - IVF file partition

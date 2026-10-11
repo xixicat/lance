@@ -10,6 +10,38 @@ use serde::{Deserialize, Serialize};
 use super::{DEFAULT_MAX_OCCLUSION_SIZE, GRAPH_SLACK_FACTOR};
 use crate::vector::{ApproxMode, Query};
 
+/// How disk sectors are filled when `storage` is [`DiskannStorageType::Disk`].
+///
+/// Memory layout ignores this. Default is [`DiskannPageOrder::Identity`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, DeepSizeOf, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DiskannPageOrder {
+    /// Keep build-time node ids and pack them in that order.
+    #[default]
+    Identity,
+    /// Greedy page fill from the entry point, then renumber so neighbors share sectors.
+    NeighborFirst,
+}
+
+impl DiskannPageOrder {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Identity => "identity",
+            Self::NeighborFirst => "neighbor_first",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "" | "identity" => Ok(Self::Identity),
+            "neighbor_first" => Ok(Self::NeighborFirst),
+            other => Err(Error::invalid_input(format!(
+                "unknown diskann page_order {other:?}, expected \"identity\" or \"neighbor_first\""
+            ))),
+        }
+    }
+}
+
 /// Where the Vamana graph adjacency is stored during build and search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, DeepSizeOf)]
 pub enum DiskannStorageType {
@@ -40,6 +72,10 @@ pub struct DiskannBuildParams {
     pub prefetch_distance: Option<usize>,
     /// Physical storage layout for the graph.
     pub storage: DiskannStorageType,
+    /// Sector fill order. Only used when `storage` is disk.
+    /// Missing values deserialize as [`DiskannPageOrder::Identity`].
+    #[serde(default)]
+    pub page_order: DiskannPageOrder,
 }
 
 impl Default for DiskannBuildParams {
@@ -54,6 +90,7 @@ impl Default for DiskannBuildParams {
             max_occlusion_size: DEFAULT_MAX_OCCLUSION_SIZE,
             prefetch_distance: Some(2),
             storage: DiskannStorageType::Memory,
+            page_order: DiskannPageOrder::Identity,
         }
     }
 }
@@ -73,6 +110,7 @@ impl From<&DiskannBuildParams> for crate::pb::DiskannParameters {
                 DiskannStorageType::Memory => "memory".to_string(),
                 DiskannStorageType::Disk => "disk".to_string(),
             },
+            page_order: params.page_order.as_str().to_string(),
         }
     }
 }
@@ -100,6 +138,7 @@ impl TryFrom<crate::pb::DiskannParameters> for DiskannBuildParams {
             max_occlusion_size: proto.max_occlusion_size as usize,
             prefetch_distance: proto.prefetch_distance.map(|d| d as usize),
             storage,
+            page_order: DiskannPageOrder::parse(&proto.page_order)?,
         })
     }
 }
@@ -176,6 +215,12 @@ impl DiskannBuildParams {
         self
     }
 
+    /// Select how disk sectors are filled. Ignored for memory layout.
+    pub fn with_page_order(mut self, page_order: DiskannPageOrder) -> Self {
+        self.page_order = page_order;
+        self
+    }
+
     /// Maximum allowed degree before reverse-edge pruning (`ceil(r * 1.3)`).
     pub fn max_degree(&self) -> usize {
         (self.r as f32 * GRAPH_SLACK_FACTOR).ceil() as usize
@@ -236,6 +281,8 @@ pub struct DiskannQueryParams {
     pub dist_q_c: f32,
     /// Speed / accuracy tradeoff forwarded to the distance calculator (RQ).
     pub approx_mode: ApproxMode,
+    /// Frontier width for disk sector search. Memory search ignores this.
+    pub beam_width: usize,
 }
 
 impl From<&Query> for DiskannQueryParams {
@@ -247,6 +294,7 @@ impl From<&Query> for DiskannQueryParams {
             upper_bound: query.upper_bound,
             dist_q_c: query.dist_q_c,
             approx_mode: query.approx_mode,
+            beam_width: super::disk::DEFAULT_BEAM_WIDTH,
         }
     }
 }
@@ -268,6 +316,7 @@ mod tests {
         assert_eq!(p.max_occlusion_size, 750);
         assert_eq!(p.prefetch_distance, Some(2));
         assert_eq!(p.storage, DiskannStorageType::Memory);
+        assert_eq!(p.page_order, DiskannPageOrder::Identity);
         assert_eq!(p.max_degree(), 42); // ceil(32 * 1.3) = 42
     }
 
@@ -294,6 +343,34 @@ mod tests {
             .validate()
             .unwrap_err();
         assert!(err.to_string().contains("l_build"));
+    }
+
+    #[test]
+    fn missing_page_order_defaults_to_identity() {
+        let mut value = serde_json::to_value(DiskannBuildParams::default()).unwrap();
+        value.as_object_mut().unwrap().remove("page_order");
+        let restored: DiskannBuildParams = serde_json::from_value(value).unwrap();
+        assert_eq!(restored.page_order, DiskannPageOrder::Identity);
+    }
+
+    #[test]
+    fn page_order_proto_roundtrip() {
+        let params = DiskannBuildParams::default().with_page_order(DiskannPageOrder::NeighborFirst);
+        let proto = crate::pb::DiskannParameters::from(&params);
+        assert_eq!(proto.page_order, "neighbor_first");
+        let restored = DiskannBuildParams::try_from(proto).unwrap();
+        assert_eq!(restored.page_order, DiskannPageOrder::NeighborFirst);
+
+        let mut absent = crate::pb::DiskannParameters::from(&DiskannBuildParams::default());
+        absent.page_order.clear();
+        let restored = DiskannBuildParams::try_from(absent).unwrap();
+        assert_eq!(restored.page_order, DiskannPageOrder::Identity);
+    }
+
+    #[test]
+    fn page_order_rejects_neighbor_alias() {
+        let err = DiskannPageOrder::parse("neighbor").unwrap_err();
+        assert!(err.to_string().contains("neighbor_first"), "{err}");
     }
 
     #[test]

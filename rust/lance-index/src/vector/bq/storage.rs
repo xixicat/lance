@@ -516,6 +516,99 @@ impl RabitQuantizationStorage {
         self.metadata.code_dim()
     }
 
+    /// One inline disk record per row, in storage order.
+    pub fn disk_records(&self) -> Result<Vec<Vec<u8>>> {
+        let n = self.len();
+        let dim = self.code_dim();
+        let binary_len = rabit_binary_code_bytes(dim);
+        let expected = rq_disk_record_len(dim, self.metadata.num_bits)?;
+        let ex_bits = rabit_ex_bits(self.metadata.num_bits)?;
+        let ex_len = if ex_bits == 0 {
+            0
+        } else {
+            blocked_ex_code_bytes(dim, ex_bits)
+        };
+        let codes = self.codes.values().as_primitive::<UInt8Type>().values();
+        let num_vectors = if binary_len == 0 {
+            0
+        } else {
+            codes.len() / binary_len
+        };
+        if num_vectors != n {
+            return Err(Error::internal(format!(
+                "RQ code rows {num_vectors} != storage rows {n}"
+            )));
+        }
+        let mut records = Vec::with_capacity(n);
+        for id in 0..n {
+            let mut record = Vec::with_capacity(expected);
+            record.extend(get_rq_code(codes, id, n, binary_len));
+            record.extend_from_slice(&self.add_factors.values()[id].to_le_bytes());
+            record.extend_from_slice(&self.scale_factors.values()[id].to_le_bytes());
+            if ex_len > 0 {
+                let ex = self.ex_codes.as_ref().ok_or_else(|| {
+                    Error::internal(format!(
+                        "RabitQ num_bits={} is missing ex codes for a disk record",
+                        self.metadata.num_bits
+                    ))
+                })?;
+                let width = ex.value_length() as usize;
+                if width != ex_len {
+                    return Err(Error::internal(format!(
+                        "ex code width {width} != blocked length {ex_len}"
+                    )));
+                }
+                let values = ex.values().as_primitive::<UInt8Type>().values();
+                let start = id * width;
+                record.extend_from_slice(&values[start..start + width]);
+                let ex_add = self.ex_add_factors.as_ref().ok_or_else(|| {
+                    Error::internal("RabitQ disk record is missing ex add factors".to_string())
+                })?;
+                let ex_scale = self.ex_scale_factors.as_ref().ok_or_else(|| {
+                    Error::internal("RabitQ disk record is missing ex scale factors".to_string())
+                })?;
+                record.extend_from_slice(&ex_add.values()[id].to_le_bytes());
+                record.extend_from_slice(&ex_scale.values()[id].to_le_bytes());
+            }
+            if record.len() != expected {
+                return Err(Error::internal(format!(
+                    "disk RQ record len {} != {expected}",
+                    record.len()
+                )));
+            }
+            records.push(record);
+        }
+        Ok(records)
+    }
+
+    fn row_ids_only(
+        batch: RecordBatch,
+        metadata: &RabitQuantizationMetadata,
+        distance_type: DistanceType,
+    ) -> Result<Self> {
+        let row_ids = batch[ROW_ID].as_primitive::<UInt64Type>().clone();
+        let code_len = metadata.binary_code_bytes().max(1) as i32;
+        let codes =
+            FixedSizeListArray::try_new_from_values(UInt8Array::from(Vec::<u8>::new()), code_len)?;
+        let empty_f32 = Float32Array::from(Vec::<f32>::new());
+        let mut metadata = metadata.clone();
+        metadata.packed = true;
+        Ok(Self {
+            metadata,
+            batch,
+            distance_type,
+            row_ids,
+            codes,
+            add_factors: empty_f32.clone(),
+            scale_factors: empty_f32,
+            error_factors: None,
+            ex_codes: None,
+            packed_ex_codes: None,
+            ex_add_factors: None,
+            ex_scale_factors: None,
+        })
+    }
+
     fn residual_query_factor(&self, dist_q_c: f32) -> f32 {
         match self.distance_type {
             DistanceType::L2 | DistanceType::Cosine => dist_q_c,
@@ -1769,6 +1862,169 @@ pub(crate) fn load_blocked_ex_codes(
     Ok((batch, blocked))
 }
 
+/// Byte length of one inline disk RQ record for `dim` and `num_bits`.
+///
+/// Layout is `[binary][add f32][scale f32]` and, when `num_bits > 1`,
+/// `[blocked ex code][ex_add f32][ex_scale f32]`.
+pub fn rq_disk_record_len(dim: usize, num_bits: u8) -> Result<usize> {
+    if dim == 0 {
+        return Err(Error::invalid_input(
+            "rq dim must be at least 1".to_string(),
+        ));
+    }
+    validate_rq_num_bits(num_bits)?;
+    let binary = rabit_binary_code_bytes(dim);
+    let ex_bits = rabit_ex_bits(num_bits)?;
+    if ex_bits == 0 {
+        return Ok(binary + 8);
+    }
+    Ok(binary + 8 + blocked_ex_code_bytes(dim, ex_bits) + 8)
+}
+
+/// Query-side state for scoring one inline RQ record.
+struct RqDiskQuery {
+    num_bits: u8,
+    estimator: RabitQueryEstimator,
+    dist_table: Vec<f32>,
+    ex_query: Vec<f32>,
+    sum_q: f32,
+    sqrt_d: f32,
+    query_factor: f32,
+    binary_len: usize,
+    ex_len: usize,
+    ex_dot: Option<ExDotFn>,
+    approx_mode: ApproxMode,
+}
+
+impl RqDiskQuery {
+    fn distance(&self, record: &[u8]) -> f32 {
+        let binary = &record[..self.binary_len];
+        let add = f32::from_le_bytes(
+            record[self.binary_len..self.binary_len + 4]
+                .try_into()
+                .expect("add f32"),
+        );
+        let scale = f32::from_le_bytes(
+            record[self.binary_len + 4..self.binary_len + 8]
+                .try_into()
+                .expect("scale f32"),
+        );
+        let dist = compute_single_rq_distance(binary, 0, 1, self.binary_len, &self.dist_table);
+        let ex_bits = self.num_bits.saturating_sub(1);
+        if self.estimator == RabitQueryEstimator::ResidualQuery
+            || ex_bits == 0
+            || self.approx_mode == ApproxMode::Fast
+        {
+            return match self.estimator {
+                RabitQueryEstimator::ResidualQuery => {
+                    let dist_vq_qr = (2.0 * dist - self.sum_q) / self.sqrt_d;
+                    dist_vq_qr * scale + add + self.query_factor
+                }
+                RabitQueryEstimator::RawQuery => {
+                    (dist - 0.5 * self.sum_q) * scale + add + self.query_factor
+                }
+            };
+        }
+        let ex_off = self.binary_len + 8;
+        let ex = &record[ex_off..ex_off + self.ex_len];
+        let ex_add = f32::from_le_bytes(
+            record[ex_off + self.ex_len..ex_off + self.ex_len + 4]
+                .try_into()
+                .expect("ex_add f32"),
+        );
+        let ex_scale = f32::from_le_bytes(
+            record[ex_off + self.ex_len + 4..ex_off + self.ex_len + 8]
+                .try_into()
+                .expect("ex_scale f32"),
+        );
+        let ex_dist = (self
+            .ex_dot
+            .expect("raw-query multi-bit disk RQ requires an ex-dot kernel"))(
+            self.ex_query.as_slice(),
+            ex,
+        );
+        let code_bias = -((1u32 << ex_bits) as f32 - 0.5);
+        let full_dot = (1u32 << ex_bits) as f32 * dist + ex_dist + code_bias * self.sum_q;
+        full_dot * ex_scale + ex_add + self.query_factor
+    }
+}
+
+pub(crate) fn rq_disk_record_scorer(
+    metadata: &RabitQuantizationMetadata,
+    distance_type: DistanceType,
+    query: &dyn Array,
+    dist_q_c: f32,
+    residual_centroid: Option<&dyn Array>,
+    approx_mode: ApproxMode,
+) -> Result<Arc<dyn Fn(&[u8]) -> f32 + Send + Sync>> {
+    let dim = metadata.rotated_dim();
+    if dim == 0 {
+        return Err(Error::invalid_input(
+            "RabitQ disk query has rotated_dim 0".to_string(),
+        ));
+    }
+    let mut rotated = vec![0.0f32; dim];
+    metadata.rotate_vector_with_residual_into(query, residual_centroid, &mut rotated);
+    let dist_table = build_dist_table_direct::<Float32Type>(&rotated);
+    let sum_q = rotated.iter().copied().sum();
+    let distance_type = match (metadata.query_estimator, distance_type) {
+        (RabitQueryEstimator::RawQuery, DistanceType::Cosine) => DistanceType::L2,
+        _ => distance_type,
+    };
+    let query_factor = match metadata.query_estimator {
+        RabitQueryEstimator::ResidualQuery => match distance_type {
+            DistanceType::L2 | DistanceType::Cosine => dist_q_c,
+            DistanceType::Dot => dist_q_c - 1.0,
+            other => {
+                return Err(Error::invalid_input(format!(
+                    "RabitQ does not support distance type: {other}"
+                )));
+            }
+        },
+        RabitQueryEstimator::RawQuery => match distance_type {
+            DistanceType::L2 => dist_q_c,
+            DistanceType::Dot | DistanceType::Cosine => dist_q_c - 1.0,
+            other => {
+                return Err(Error::invalid_input(format!(
+                    "RabitQ does not support distance type: {other}"
+                )));
+            }
+        },
+    };
+    let ex_query = if dim.is_multiple_of(EX_DOT_BLOCK_DIMS) {
+        rotated
+    } else {
+        let mut padded = vec![0.0; padded_query_len(dim)];
+        pad_query_into(&rotated, &mut padded);
+        padded
+    };
+    let ex_bits = rabit_ex_bits(metadata.num_bits)?;
+    let state = RqDiskQuery {
+        num_bits: metadata.num_bits,
+        estimator: metadata.query_estimator,
+        dist_table,
+        ex_query,
+        sum_q,
+        sqrt_d: (dim as f32 * metadata.num_bits as f32).sqrt(),
+        query_factor,
+        binary_len: rabit_binary_code_bytes(dim),
+        ex_len: if ex_bits == 0 {
+            0
+        } else {
+            blocked_ex_code_bytes(dim, ex_bits)
+        },
+        ex_dot: (ex_bits > 0).then(|| ex_dot_kernel(ex_bits)),
+        approx_mode,
+    };
+    let expected = rq_disk_record_len(dim, metadata.num_bits)?;
+    Ok(Arc::new(move |record: &[u8]| {
+        if record.len() != expected {
+            return f32::MAX;
+        }
+        state.distance(record)
+    }))
+}
+
 impl DistCalculator for RabitDistCalculator<'_> {
     #[inline(always)]
     fn distance(&self, id: u32) -> f32 {
@@ -2437,6 +2693,13 @@ impl QuantizerStorage for RabitQuantizationStorage {
             _ => distance_type,
         };
         validate_rq_num_bits(metadata.num_bits)?;
+        if batch.column_by_name(RABIT_CODE_COLUMN).is_none() {
+            let storage = Self::row_ids_only(batch, metadata, distance_type)?;
+            return match build_frag_reuse_mapping(fri.as_deref(), &storage.row_ids) {
+                Some(mapping) => storage.remap(&RowAddrRemap::direct(mapping)),
+                None => Ok(storage),
+            };
+        }
         let row_ids = batch[ROW_ID].as_primitive::<UInt64Type>().clone();
         let codes = batch[RABIT_CODE_COLUMN].as_fixed_size_list().clone();
         let expected_code_bytes = metadata.binary_code_bytes();
@@ -2549,6 +2812,10 @@ impl QuantizerStorage for RabitQuantizationStorage {
 
     fn metadata(&self) -> &Self::Metadata {
         &self.metadata
+    }
+
+    fn export_disk_records(&self) -> Result<Vec<Vec<u8>>> {
+        self.disk_records()
     }
 
     async fn load_partition(
@@ -3003,6 +3270,102 @@ mod tests {
     fn test_new_rabit_metadata_uses_raw_query_estimator() {
         let metadata = make_test_metadata(64);
         assert_eq!(metadata.query_estimator, RabitQueryEstimator::RawQuery);
+    }
+
+    #[test]
+    fn disk_record_distance_matches_storage_distance() {
+        let code_dim = 64usize;
+        let n = 40;
+        let original_codes = make_test_codes(n, code_dim as i32);
+        let metadata = make_test_metadata(code_dim);
+        let storage = RabitQuantizationStorage::try_from_batch(
+            make_test_batch(original_codes),
+            &metadata,
+            DistanceType::L2,
+            None,
+        )
+        .unwrap();
+        let records = storage.disk_records().unwrap();
+        assert_eq!(records.len(), n);
+        assert_eq!(
+            records[0].len(),
+            rq_disk_record_len(code_dim, metadata.num_bits).unwrap()
+        );
+        let query = Arc::new(Float32Array::from_iter_values(
+            (0..code_dim).map(|idx| idx as f32 / code_dim as f32),
+        )) as ArrayRef;
+        let calc = storage.dist_calculator(query.clone(), 0.25);
+        let score = rq_disk_record_scorer(
+            &metadata,
+            DistanceType::L2,
+            query.as_ref(),
+            0.25,
+            None,
+            crate::vector::ApproxMode::Normal,
+        )
+        .unwrap();
+        for id in [0usize, 1, 31, 32, 39] {
+            let expected = calc.distance(id as u32);
+            let actual = score(&records[id]);
+            assert!(
+                (expected - actual).abs() < 1e-4,
+                "id {id}: storage {expected} record {actual}"
+            );
+        }
+    }
+
+    #[test]
+    fn disk_record_distance_matches_multibit_storage_distance() {
+        let code_dim = 8usize;
+        let n = 40;
+        let codes = make_test_codes(n, code_dim as i32);
+        let ex = make_test_ex_codes(n, code_dim, 5);
+        let mut metadata = make_test_metadata(code_dim);
+        metadata.num_bits = 5;
+        let storage = RabitQuantizationStorage::try_from_batch(
+            make_test_batch_with_ex(codes, ex),
+            &metadata,
+            DistanceType::L2,
+            None,
+        )
+        .unwrap();
+        let records = storage.disk_records().unwrap();
+        let query = Arc::new(Float32Array::from_iter_values(
+            (0..code_dim).map(|idx| 0.1 + idx as f32),
+        )) as ArrayRef;
+        let calc = storage.dist_calculator(query.clone(), 1.5);
+        let score = rq_disk_record_scorer(
+            storage.metadata(),
+            DistanceType::L2,
+            query.as_ref(),
+            1.5,
+            None,
+            crate::vector::ApproxMode::Normal,
+        )
+        .unwrap();
+        for id in [0usize, 7, 31, 32, 39] {
+            let expected = calc.distance(id as u32);
+            let actual = score(&records[id]);
+            assert!(
+                (expected - actual).abs() < 1e-4,
+                "id {id}: storage {expected} record {actual}"
+            );
+        }
+    }
+
+    #[test]
+    fn row_id_only_batch_loads_without_code_columns() {
+        let metadata = make_test_metadata(32);
+        let batch = RecordBatch::try_from_iter(vec![(
+            ROW_ID,
+            Arc::new(UInt64Array::from_iter_values(10..14u64)) as ArrayRef,
+        )])
+        .unwrap();
+        let storage =
+            RabitQuantizationStorage::try_from_batch(batch, &metadata, DistanceType::L2, None)
+                .unwrap();
+        assert_eq!(storage.len(), 4);
+        assert_eq!(storage.row_id(2), 12);
     }
 
     fn make_test_batch(codes: FixedSizeListArray) -> RecordBatch {

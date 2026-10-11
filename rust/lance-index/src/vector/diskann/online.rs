@@ -518,6 +518,7 @@ mod tests {
             upper_bound: None,
             dist_q_c: 0.0,
             approx_mode: crate::vector::ApproxMode::Normal,
+            beam_width: 1,
         }
     }
 

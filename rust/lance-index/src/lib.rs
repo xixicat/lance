@@ -159,6 +159,7 @@ mod tests {
             IndexType::IvfHnswFlat,
             IndexType::IvfRq,
             IndexType::IvfDiskannRq,
+            IndexType::IvfDiskannMemRq,
         ];
 
         for index_type in all {
@@ -201,6 +202,7 @@ mod tests {
             ("IVF_PQ", IndexType::IvfPq),
             ("IVF_RQ", IndexType::IvfRq),
             ("IVF_DISKANN_RQ", IndexType::IvfDiskannRq),
+            ("IVF_DISKANN_MEM_RQ", IndexType::IvfDiskannMemRq),
             ("IVF_HNSW_FLAT", IndexType::IvfHnswFlat),
             ("IVF_HNSW_SQ", IndexType::IvfHnswSq),
             ("IVF_HNSW_PQ", IndexType::IvfHnswPq),

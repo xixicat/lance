@@ -47,6 +47,24 @@ pub trait IvfSubIndex: Send + Sync + Debug + DeepSizeOf {
         false
     }
 
+    /// When true, quantized payloads are stored in the graph sectors and the
+    /// auxiliary file keeps only row ids.
+    fn stores_quantization_in_graph(_params: &Self::BuildParams) -> bool {
+        false
+    }
+
+    /// Replace an already packed disk image with one that also carries `codes`.
+    ///
+    /// `codes` are in build order, one record per node. The default leaves the
+    /// sub-index unchanged.
+    fn with_disk_records(self, codes: Vec<Vec<u8>>) -> Result<Self>
+    where
+        Self: Sized,
+    {
+        let _ = codes;
+        Ok(self)
+    }
+
     /// Search the sub index for nearest neighbors.
     /// # Arguments:
     /// * `query` - The query vector
@@ -128,6 +146,36 @@ pub trait IvfSubIndex: Send + Sync + Debug + DeepSizeOf {
 
     /// Encode the sub index into a record batch
     fn to_batch(&self) -> Result<RecordBatch>;
+
+    /// Packed sector image when this sub-index was built with disk layout.
+    fn disk_sector_image(&self) -> Option<Arc<diskann::DiskSectorImage>> {
+        None
+    }
+
+    /// Global-buffer coordinates of a disk graph loaded from an index file.
+    fn disk_placement(&self) -> Option<diskann::DiskPlacement> {
+        None
+    }
+
+    /// Search packed sectors. `score` reads the code bytes stored on each node.
+    /// `storage` supplies row ids in that same packed order.
+    fn search_from_source(
+        &self,
+        _source: &dyn diskann::disk::SectorSource,
+        _k: usize,
+        _l_search: usize,
+        _beam_width: usize,
+        _lower_bound: Option<f32>,
+        _upper_bound: Option<f32>,
+        _score: Arc<dyn Fn(&[u8]) -> f32 + Send + Sync>,
+        _accept_row: Arc<dyn Fn(u64) -> bool + Send + Sync>,
+    ) -> impl std::future::Future<Output = Result<RecordBatch>> + Send {
+        async {
+            Err(Error::not_supported(
+                "this sub-index has no disk sector layout".to_string(),
+            ))
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

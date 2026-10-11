@@ -25,9 +25,9 @@ use async_trait::async_trait;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use futures::StreamExt;
 use futures::future::BoxFuture;
 use futures::prelude::stream::{self, TryStreamExt};
-use futures::{StreamExt, TryFutureExt};
 use lance_arrow::RecordBatchExt;
 use lance_core::cache::{
     CacheCodec, CacheCodecImpl, CacheEntryReader, CacheEntryWriter, CacheKey, CacheKeySchema,
@@ -669,6 +669,10 @@ pub struct IVFIndex<S: IvfSubIndex + 'static, Q: Quantization + 'static> {
 
     index_cache: WeakLanceCache,
 
+    /// Disk partitions already opened from metadata. Sector bytes stay out of
+    /// this map; the shell only keeps placement and the node cache.
+    disk_shells: Mutex<HashMap<usize, Vamana>>,
+
     io_parallelism: usize,
     /// Cumulative I/O performed while opening this index (file footers, IVF
     /// centroids, quantization metadata).  Captured once in `try_new`; exposed
@@ -832,6 +836,12 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         metrics: &dyn MetricsCollector,
         raw_query_context: Option<Arc<RabitRawQueryContext>>,
     ) -> Result<PreparedPartitionSearch<S, Q>> {
+        if self.partition_is_disk(partition_id) {
+            return Err(Error::not_supported(
+                "IVF_DISKANN_RQ searches sectors directly and does not prepare an in-memory partition"
+                    .to_string(),
+            ));
+        }
         let (part_entry, ()) = tokio::try_join!(
             self.load_partition(partition_id, true, metrics),
             pre_filter.wait_for_ready(),
@@ -859,6 +869,12 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         metrics: &dyn MetricsCollector,
         raw_query_context: Option<Arc<RabitRawQueryContext>>,
     ) -> Result<PreparedPartitionSearch<S, Q>> {
+        if self.partition_is_disk(partition_id) {
+            return Err(Error::not_supported(
+                "IVF_DISKANN_RQ searches sectors directly and does not prepare an in-memory partition"
+                    .to_string(),
+            ));
+        }
         let part_entry = self.load_partition(partition_id, true, metrics).await?;
         let pre_filter =
             Self::prefilter_for_partition(&self.index_cache, partition_id, &part_entry, pre_filter)
@@ -1209,6 +1225,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             sub_index_metadata,
             distance_type,
             index_cache: WeakLanceCache::from(&index_cache),
+            disk_shells: Mutex::new(HashMap::new()),
             io_parallelism,
             open_io_stats,
             _marker: PhantomData,
@@ -1249,6 +1266,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             sub_index_metadata,
             distance_type,
             index_cache: WeakLanceCache::from(&index_cache),
+            disk_shells: Mutex::new(HashMap::new()),
             io_parallelism,
             // Reconstruction from cached state re-opens readers on its own path;
             // the open-time I/O is not attributed here (it is a one-time cost,
@@ -1369,6 +1387,209 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         Ok(PartitionEntry::new(idx, storage))
     }
 
+    fn index_uses_disk_sectors(&self) -> bool {
+        self.sub_index_metadata
+            .iter()
+            .any(|json| !json.is_empty() && Self::metadata_is_disk(json))
+    }
+
+    fn metadata_is_disk(json: &str) -> bool {
+        serde_json::from_str::<lance_index::vector::diskann::storage::VamanaMetadata>(json)
+            .ok()
+            .is_some_and(|metadata| {
+                metadata.params.storage == lance_index::vector::diskann::DiskannStorageType::Disk
+            })
+    }
+
+    fn disk_num_nodes(&self, partition_id: usize) -> usize {
+        self.sub_index_metadata
+            .get(partition_id)
+            .and_then(|json| {
+                if json.is_empty() {
+                    None
+                } else {
+                    serde_json::from_str::<lance_index::vector::diskann::storage::VamanaMetadata>(
+                        json,
+                    )
+                    .ok()
+                }
+            })
+            .map(|metadata| metadata.num_nodes as usize)
+            .unwrap_or(0)
+    }
+
+    fn partition_is_disk(&self, partition_id: usize) -> bool {
+        self.sub_index_metadata
+            .get(partition_id)
+            .is_some_and(|json| !json.is_empty() && Self::metadata_is_disk(json))
+    }
+
+    async fn search_disk_partition_range(
+        self: Arc<Self>,
+        query: Query,
+        partitions: Arc<UInt32Array>,
+        q_c_dists: Arc<Float32Array>,
+        start_idx: usize,
+        end_idx: usize,
+        pre_filter: Arc<dyn PreFilter>,
+        control: Option<Arc<dyn PartitionSearchControl>>,
+        metrics: Arc<dyn MetricsCollector>,
+    ) -> Result<SendableRecordBatchStream> {
+        if start_idx > end_idx || end_idx > partitions.len() {
+            return Err(Error::invalid_input(format!(
+                "invalid partition search range [{start_idx}, {end_idx}) for {} partitions",
+                partitions.len()
+            )));
+        }
+        pre_filter.wait_for_ready().await?;
+        let (batch_tx, batch_rx) = mpsc::channel::<DataFusionResult<RecordBatch>>(1);
+        tokio::spawn(async move {
+            for idx in start_idx..end_idx {
+                if control
+                    .as_ref()
+                    .is_some_and(|control| control.should_stop())
+                    || batch_tx.is_closed()
+                {
+                    return;
+                }
+                let part_id = partitions.value(idx) as usize;
+                let mut query = query.clone();
+                query.dist_q_c = q_c_dists.value(idx);
+                let batch = if self.partition_is_disk(part_id) {
+                    self.search_disk_partition(
+                        part_id,
+                        &query,
+                        pre_filter.clone(),
+                        metrics.as_ref(),
+                    )
+                    .await
+                    .map_err(DataFusionError::from)
+                } else {
+                    Ok(RecordBatch::new_empty(VECTOR_RESULT_SCHEMA.clone()))
+                };
+                if let Ok(batch) = batch.as_ref()
+                    && let Some(control) = control.as_ref()
+                {
+                    control.record_batch(batch);
+                }
+                if batch_tx.send(batch).await.is_err() {
+                    return;
+                }
+            }
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            VECTOR_RESULT_SCHEMA.clone(),
+            ReceiverStream::new(batch_rx),
+        )))
+    }
+
+    fn disk_shell(&self, partition_id: usize) -> Result<Vamana> {
+        let mut shells = self.disk_shells.lock().map_err(|_| {
+            Error::internal("DiskANN partition shell lock was poisoned".to_string())
+        })?;
+        if let Some(shell) = shells.get(&partition_id) {
+            return Ok(shell.clone());
+        }
+        let json = self.sub_index_metadata.get(partition_id).ok_or_else(|| {
+            Error::index(format!("disk partition {partition_id} has no metadata"))
+        })?;
+        let shell = Vamana::open_disk_shell(json)?;
+        shells.insert(partition_id, shell.clone());
+        Ok(shell)
+    }
+
+    async fn disk_partition_row_ids(&self, partition_id: usize) -> Result<Vec<u64>> {
+        let shell = self.disk_shell(partition_id)?;
+        let placement = shell.disk_placement().ok_or_else(|| {
+            Error::index(format!(
+                "disk partition {partition_id} is missing sector placement"
+            ))
+        })?;
+        let source = GlobalBufferSectorSource {
+            reader: &self.reader,
+            base: placement.sector_buffer_base,
+        };
+        use lance_index::vector::diskann::disk::SectorSource;
+        let nodes_per_sector = placement.nodes_per_sector as usize;
+        let mut row_ids = Vec::with_capacity(placement.num_nodes as usize);
+        for sector_id in 0..placement.num_sectors {
+            let bytes = source.read_sector(sector_id).await?;
+            for slot in 0..nodes_per_sector {
+                let node_id = sector_id as usize * nodes_per_sector + slot;
+                if node_id >= placement.num_nodes as usize {
+                    break;
+                }
+                let node = lance_index::vector::diskann::disk::node_in_sector(
+                    &bytes,
+                    slot,
+                    placement.node_len as usize,
+                    placement.max_degree as usize,
+                    placement.code_len as usize,
+                )?;
+                row_ids.push(node.row_id());
+            }
+        }
+        Ok(row_ids)
+    }
+
+    async fn search_disk_partition(
+        &self,
+        partition_id: usize,
+        query: &Query,
+        pre_filter: Arc<dyn PreFilter>,
+        _metrics: &dyn MetricsCollector,
+    ) -> Result<RecordBatch> {
+        let shell = self.disk_shell(partition_id)?;
+        let placement = shell.disk_placement().ok_or_else(|| {
+            Error::index(format!(
+                "disk partition {partition_id} is missing sector placement"
+            ))
+        })?;
+        let partition_centroid = self.ivf.centroid(partition_id);
+        let query = Self::preprocess_partition_query(
+            self.use_query_residual,
+            self.use_residual_scratch,
+            partition_id,
+            partition_centroid.as_ref(),
+            query,
+        )?;
+        let residual = if self.use_query_residual && self.use_residual_scratch {
+            partition_centroid.as_deref()
+        } else {
+            None
+        };
+        let score = Q::disk_record_scorer(
+            self.storage.metadata(),
+            self.distance_type,
+            query.key.as_ref(),
+            query.dist_q_c,
+            residual,
+            query.approx_mode,
+        )?;
+        let source = GlobalBufferSectorSource {
+            reader: &self.reader,
+            base: placement.sector_buffer_base,
+        };
+        let refine_factor = query.refine_factor.unwrap_or(1) as usize;
+        let k = query.k * refine_factor;
+        let l_search = query.ef.unwrap_or(k + k / 2);
+        let mask = pre_filter.mask();
+        let accept_all = pre_filter.is_empty();
+        let accept_row: Arc<dyn Fn(u64) -> bool + Send + Sync> =
+            Arc::new(move |row_id| accept_all || mask.selected(row_id));
+        let params = lance_index::vector::diskann::DiskannQueryParams {
+            l_search,
+            lower_bound: query.lower_bound,
+            upper_bound: query.upper_bound,
+            dist_q_c: query.dist_q_c,
+            approx_mode: query.approx_mode,
+            beam_width: lance_index::vector::diskann::disk::DEFAULT_BEAM_WIDTH,
+        };
+        shell
+            .search_from_source(&source, k, &params, &score, &accept_row)
+            .await
+    }
+
     pub async fn load_partition_storage(
         &self,
         partition_id: usize,
@@ -1424,9 +1645,14 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> Index for IVFIndex<S, 
     async fn prewarm(&self) -> Result<()> {
         futures::stream::iter(0..self.ivf.num_partitions())
             .map(Ok)
-            .try_for_each_concurrent(Some(self.io_parallelism), |part_id| {
-                self.load_partition(part_id, true, &NoOpMetricsCollector)
-                    .map_ok(|_| ())
+            .try_for_each_concurrent(Some(self.io_parallelism), |part_id| async move {
+                if self.partition_is_disk(part_id) {
+                    self.disk_shell(part_id).map(|_| ())
+                } else {
+                    self.load_partition(part_id, true, &NoOpMetricsCollector)
+                        .await
+                        .map(|_| ())
+                }
             })
             .await
     }
@@ -1442,7 +1668,13 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> Index for IVFIndex<S, 
             (SubIndexType::Hnsw, QuantizationType::Scalar) => IndexType::IvfHnswSq,
             (SubIndexType::Hnsw, QuantizationType::Flat)
             | (SubIndexType::Hnsw, QuantizationType::FlatBin) => IndexType::IvfHnswFlat,
-            (SubIndexType::Diskann, QuantizationType::Rabit) => IndexType::IvfDiskannRq,
+            (SubIndexType::Diskann, QuantizationType::Rabit) => {
+                if (0..self.ivf.num_partitions()).any(|part_id| self.partition_is_disk(part_id)) {
+                    IndexType::IvfDiskannRq
+                } else {
+                    IndexType::IvfDiskannMemRq
+                }
+            }
             (sub_index_type, quantization_type) => {
                 unimplemented!(
                     "unsupported index type: {}, {}",
@@ -1456,14 +1688,21 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> Index for IVFIndex<S, 
     fn statistics(&self) -> Result<serde_json::Value> {
         let partitions_statistics = (0..self.ivf.num_partitions())
             .map(|part_id| IvfIndexPartitionStatistics {
-                size: self.storage.partition_size(part_id) as u32,
+                size: self.partition_size(part_id) as u32,
             })
             .collect::<Vec<_>>();
 
         let centroid_vecs = maybe_centroids_for_stats(self.ivf.centroids.as_ref().unwrap())?;
 
         let (sub_index_type, quantization_type) = self.sub_index_type();
-        let index_type = index_type_string(sub_index_type, quantization_type);
+        let index_type = if matches!(
+            (sub_index_type, quantization_type),
+            (SubIndexType::Diskann, QuantizationType::Rabit)
+        ) {
+            self.index_type().to_string()
+        } else {
+            index_type_string(sub_index_type, quantization_type)
+        };
         let mut sub_index_stats: serde_json::Map<String, serde_json::Value> =
             if let Some(metadata) = self.sub_index_metadata.iter().find(|m| !m.is_empty()) {
                 serde_json::from_str(metadata)?
@@ -1525,6 +1764,29 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> Index for IVFIndex<S, 
     }
 }
 
+struct GlobalBufferSectorSource<'a> {
+    reader: &'a FileReader,
+    base: u32,
+}
+
+#[async_trait]
+impl lance_index::vector::diskann::disk::SectorSource for GlobalBufferSectorSource<'_> {
+    async fn read_sector(&self, sector_id: u32) -> lance_core::Result<Vec<u8>> {
+        let bytes = self
+            .reader
+            .read_global_buffer(self.base.saturating_add(sector_id))
+            .await?;
+        let expected = lance_index::vector::diskann::layout::SECTOR_LEN;
+        if bytes.len() != expected {
+            return Err(lance_core::Error::index(format!(
+                "disk sector {sector_id} is {} bytes, expected {expected}",
+                bytes.len()
+            )));
+        }
+        Ok(bytes.to_vec())
+    }
+}
+
 #[async_trait]
 impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFIndex<S, Q> {
     async fn search(
@@ -1562,6 +1824,13 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
         pre_filter: Arc<dyn PreFilter>,
         metrics: &dyn MetricsCollector,
     ) -> Result<RecordBatch> {
+        if self.partition_is_disk(partition_id) {
+            pre_filter.wait_for_ready().await?;
+            return self
+                .search_disk_partition(partition_id, query, pre_filter, metrics)
+                .await;
+        }
+
         let part_entry = self.load_partition(partition_id, true, metrics).await?;
         pre_filter.wait_for_ready().await?;
         let pre_filter =
@@ -1651,7 +1920,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
     }
 
     fn supports_prepared_partition_search(&self) -> bool {
-        true
+        !self.index_uses_disk_sectors()
     }
 
     fn auto_query_parallelism(&self, cpu_pool_size: usize) -> usize {
@@ -1680,6 +1949,13 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
                 partitions.len(),
                 q_c_dists.len()
             )));
+        }
+        if self.index_uses_disk_sectors() {
+            return self
+                .search_disk_partition_range(
+                    query, partitions, q_c_dists, start_idx, end_idx, pre_filter, control, metrics,
+                )
+                .await;
         }
         if start_idx > end_idx || end_idx > partitions.len() {
             return Err(Error::invalid_input(format!(
@@ -1963,6 +2239,25 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
         with_vector: bool,
         metrics: &dyn MetricsCollector,
     ) -> Result<SendableRecordBatchStream> {
+        if self.partition_is_disk(partition_id) {
+            if with_vector {
+                return Err(Error::not_supported(
+                    "IVF_DISKANN_RQ partitions do not store raw vectors in the index".to_string(),
+                ));
+            }
+            let row_ids = self.disk_partition_row_ids(partition_id).await?;
+            let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+                ROW_ID,
+                DataType::UInt64,
+                false,
+            )]));
+            let batch =
+                RecordBatch::try_new(schema.clone(), vec![Arc::new(UInt64Array::from(row_ids))])?;
+            return Ok(Box::pin(RecordBatchStreamAdapter::new(
+                schema,
+                stream::once(async { Ok(batch) }),
+            )));
+        }
         let partition = self.load_partition(partition_id, false, metrics).await?;
         let store = &partition.storage;
         let schema = if with_vector {
@@ -1989,7 +2284,13 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
     }
 
     fn num_rows(&self) -> u64 {
-        self.storage.num_rows()
+        if self.index_uses_disk_sectors() {
+            (0..self.ivf.num_partitions())
+                .map(|part_id| self.disk_num_nodes(part_id) as u64)
+                .sum()
+        } else {
+            self.storage.num_rows()
+        }
     }
 
     fn row_ids(&self) -> Box<dyn Iterator<Item = &'_ u64> + '_> {
@@ -2011,7 +2312,11 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
     }
 
     fn partition_size(&self, part_id: usize) -> usize {
-        self.storage.partition_size(part_id)
+        if self.partition_is_disk(part_id) {
+            self.disk_num_nodes(part_id)
+        } else {
+            self.storage.partition_size(part_id)
+        }
     }
 
     /// the index type of this vector index.
@@ -2161,7 +2466,7 @@ mod tests {
     use lance_index::prefilter::PreFilter;
     use lance_index::progress::IndexBuildProgress;
     use lance_index::vector::DIST_COL;
-    use lance_index::vector::diskann::{DiskannBuildParams, Vamana};
+    use lance_index::vector::diskann::{DiskannBuildParams, DiskannStorageType, Vamana};
     use lance_index::vector::flat::index::{FlatIndex, FlatQuantizer};
     use lance_index::vector::flat::storage::FlatFloatStorage;
     use lance_index::vector::hnsw::HNSW;
@@ -5346,6 +5651,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_ivf_diskann_rq_disk_sectors_recall_and_append() {
+        let test_dir = TempStrDir::default();
+        let test_uri = test_dir.as_str();
+        let (mut dataset, vectors) = generate_multifragment_dataset(test_uri).await;
+        let params = VectorIndexParams::with_ivf_diskann_rq_params(
+            DistanceType::L2,
+            IvfBuildParams::new(4),
+            DiskannBuildParams::default()
+                .with_r(16)
+                .with_l_build(32)
+                .with_storage(DiskannStorageType::Disk),
+            RQBuildParams::with_rotation_type(5, RQRotationType::Fast),
+        );
+        dataset
+            .create_index(&["vector"], IndexType::Vector, None, &params, true)
+            .await
+            .unwrap();
+        assert_diskann_recall::<Float32Type>(&params, 4, 0.9, &dataset, &vectors, 10, 128).await;
+        let query = vectors.value(0);
+        let sequential = dataset
+            .scan()
+            .nearest("vector", query.as_primitive::<Float32Type>(), 10)
+            .unwrap()
+            .nprobes(4)
+            .ef(128)
+            .query_parallelism(1)
+            .with_row_id()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(sequential.num_rows(), 10);
+
+        append_dataset::<Float32Type>(&mut dataset, 64, 0.0..1.0).await;
+        dataset
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        let indices_after_append = dataset.load_indices().await.unwrap();
+        assert_eq!(indices_after_append.len(), 2);
+        assert_diskann_recall::<Float32Type>(&params, 4, 0.9, &dataset, &vectors, 10, 128).await;
+
+        dataset
+            .optimize_indices(&OptimizeOptions::merge(10))
+            .await
+            .unwrap();
+        let indices_after_merge = dataset.load_indices().await.unwrap();
+        assert_eq!(indices_after_merge.len(), 1);
+        assert_diskann_recall::<Float32Type>(&params, 4, 0.9, &dataset, &vectors, 10, 128).await;
+    }
+
+    #[tokio::test]
     async fn test_ivf_diskann_rq_null_vectors() {
         const NULL_COUNT: usize = 4;
         let test_dir = TempStrDir::default();
@@ -6009,7 +6365,7 @@ mod tests {
 
             let sub_index = match index_type {
                 IndexType::IvfHnswPq | IndexType::IvfHnswSq => "HNSW",
-                IndexType::IvfDiskannRq => "DISKANN",
+                IndexType::IvfDiskannRq | IndexType::IvfDiskannMemRq => "DISKANN",
                 IndexType::IvfPq => "PQ",
                 _ => "FLAT",
             };

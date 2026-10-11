@@ -77,6 +77,7 @@ struct DiskannDetailsJson {
     #[serde(skip_serializing_if = "Option::is_none")]
     prefetch_distance: Option<u32>,
     storage: String,
+    page_order: String,
 }
 
 fn is_zero(v: &u32) -> bool {
@@ -467,8 +468,12 @@ pub fn derive_vector_index_type(details: &prost_types::Any) -> String {
     let mut index_type = "IVF_".to_string();
     if d.hnsw_index_config.is_some() {
         index_type.push_str("HNSW_");
-    } else if d.diskann_index_config.is_some() {
-        index_type.push_str("DISKANN_");
+    } else if let Some(diskann) = &d.diskann_index_config {
+        if diskann.storage == "memory" {
+            index_type.push_str("DISKANN_MEM_");
+        } else {
+            index_type.push_str("DISKANN_");
+        }
     }
     match d.compression {
         None | Some(Compression::Flat(_)) => index_type.push_str("FLAT"),
@@ -513,6 +518,7 @@ pub fn vector_details_as_json(details: &prost_types::Any) -> Result<String> {
         max_occlusion_size: p.max_occlusion_size,
         prefetch_distance: p.prefetch_distance,
         storage: p.storage,
+        page_order: p.page_order,
     });
 
     let compression = d.compression.and_then(|c| match c {
@@ -673,7 +679,9 @@ async fn convert_v3_metadata_to_details(
         SupportedIvfIndexType::IvfHnswFlat => (true, CompressionKind::Flat),
         SupportedIvfIndexType::IvfHnswPq => (true, CompressionKind::Pq),
         SupportedIvfIndexType::IvfHnswSq => (true, CompressionKind::Sq),
-        SupportedIvfIndexType::IvfDiskannRq => (false, CompressionKind::Rq),
+        SupportedIvfIndexType::IvfDiskannRq | SupportedIvfIndexType::IvfDiskannMemRq => {
+            (false, CompressionKind::Rq)
+        }
     };
 
     let hnsw_index_config = if has_hnsw {
@@ -1487,7 +1495,9 @@ mod tests {
             Combo::IvfDiskannRq => VectorIndexParams::with_ivf_diskann_rq_params(
                 metric,
                 ivf,
-                lance_index::vector::diskann::DiskannBuildParams::default().with_r(16),
+                lance_index::vector::diskann::DiskannBuildParams::default()
+                    .with_r(16)
+                    .with_storage(lance_index::vector::diskann::DiskannStorageType::Disk),
                 RQBuildParams::with_rotation_type(1, RQRotationType::Matrix),
             ),
         }
@@ -1643,7 +1653,7 @@ mod tests {
         assert_eq!(restored.l_build, params.l_build);
         assert_eq!(restored.alpha, params.alpha);
 
-        assert_eq!(derive_vector_index_type(&any), "IVF_DISKANN_RQ");
+        assert_eq!(derive_vector_index_type(&any), "IVF_DISKANN_MEM_RQ");
     }
 
     #[rstest::rstest]
@@ -1696,6 +1706,7 @@ mod tests {
             max_occlusion_size: 750,
             prefetch_distance: Some(2),
             storage: "tape".to_string(),
+            page_order: String::new(),
         };
         let err = DiskannBuildParams::try_from(proto).unwrap_err();
         assert!(matches!(err, Error::InvalidInput { .. }));

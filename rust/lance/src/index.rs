@@ -3280,7 +3280,7 @@ impl DatasetIndexInternalExt for Dataset {
                         Ok(wrap_ivf(ivf))
                     }
 
-                    "IVF_DISKANN_RQ" => {
+                    "IVF_DISKANN_RQ" | "IVF_DISKANN_MEM_RQ" => {
                         let ivf = IVFIndex::<Vamana, RabitQuantizer>::try_new(
                             object_store.clone(),
                             index_dir,

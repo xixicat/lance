@@ -3,9 +3,10 @@
 
 //! Static in-memory Vamana graph construction.
 
+use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 use std::fmt::Debug;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use arrow::array::AsArray;
 use arrow_array::{ArrayRef, Float32Array, RecordBatch, UInt64Array, types::Float32Type};
@@ -21,6 +22,7 @@ use rand::seq::SliceRandom;
 use roaring::RoaringBitmap;
 use tracing::instrument;
 
+use super::disk::{self, DiskPlacement, DiskSectorImage};
 use super::graph::{VamanaGraph, VamanaGraphBuilder};
 use super::params::{DiskannBuildParams, DiskannQueryParams, DiskannStorageType};
 use super::prune::{PruneKind, PruneScratch, prune_kind, robust_prune};
@@ -46,6 +48,12 @@ struct VamanaCore {
     entry_point: NodeId,
     deleted: RoaringBitmap,
     visited_generator_queue: Arc<ArrayQueue<VisitedGenerator>>,
+    /// Present after a `storage=disk` build, before the bytes move into file buffers.
+    packed: Option<Arc<DiskSectorImage>>,
+    /// Present after load, when sectors live in index-file global buffers.
+    placement: Option<DiskPlacement>,
+    /// Hot nodes decoded from sectors. Shared across searches of this graph.
+    node_cache: Mutex<disk::PageCache>,
 }
 
 /// In-memory Vamana graph built by [`build_vamana`].
@@ -105,12 +113,296 @@ impl Vamana {
         )
     }
 
+    /// Search a disk graph whose sectors are fetched through `source`.
+    ///
+    /// Each sector record carries the dataset row id. `score` reads the RQ
+    /// bytes. `accept_row` is the prefilter. This stays on the async caller
+    /// so sector reads are not run inside the CPU pool.
+    pub async fn search_from_source(
+        &self,
+        source: &dyn disk::SectorSource,
+        k: usize,
+        params: &DiskannQueryParams,
+        score: &Arc<dyn Fn(&[u8]) -> f32 + Send + Sync>,
+        accept_row: &Arc<dyn Fn(u64) -> bool + Send + Sync>,
+    ) -> Result<RecordBatch> {
+        let placement = self.disk_placement().ok_or_else(|| {
+            Error::index(
+                "disk sector search requires placement metadata from the index file".to_string(),
+            )
+        })?;
+        if params.l_search < k {
+            return Err(Error::index(
+                "l_search must be greater than or equal to k".to_string(),
+            ));
+        }
+        if placement.code_len == 0 {
+            return Err(Error::index(
+                "disk search requires an inline RQ record on each node".to_string(),
+            ));
+        }
+        let image = DiskSectorImage {
+            bytes: Vec::new(),
+            row_ids: Vec::new(),
+            new_to_old: Vec::new(),
+            entry_point: placement.entry_point,
+            node_len: placement.node_len,
+            nodes_per_sector: placement.nodes_per_sector,
+            max_degree: placement.max_degree,
+            code_len: placement.code_len,
+            num_nodes: placement.num_nodes,
+        };
+        let beam_width = params.beam_width.max(1);
+        let l_search = params.l_search;
+        let code_len = placement.code_len as usize;
+        let mut candidates: BinaryHeap<Reverse<OrderedNode>> = BinaryHeap::new();
+        let mut results: BinaryHeap<OrderedNode<u64>> = BinaryHeap::new();
+        let mut visited = vec![false; image.num_nodes as usize];
+        let (entry_page, _) = crate::vector::diskann::layout::sector_slot(
+            image.entry_point,
+            image.nodes_per_sector as usize,
+        )?;
+        {
+            let mut cache =
+                self.inner.node_cache.lock().map_err(|_| {
+                    Error::internal("DiskANN page cache lock was poisoned".to_string())
+                })?;
+            cache.pin(entry_page);
+        }
+
+        self.cache_nodes(source, &image, &[image.entry_point])
+            .await?;
+        let entry = image.entry_point;
+        let (entry_dist, entry_row) = self.cached_score(&image, entry, code_len, score)?;
+        visited[entry as usize] = true;
+        candidates.push(Reverse(OrderedNode::new(entry, entry_dist)));
+        if self.keep_row(entry, entry_row, accept_row) {
+            results.push(OrderedNode::new(entry_row, entry_dist));
+        }
+
+        while candidates.peek().is_some() {
+            let mut beam = Vec::new();
+            while beam.len() < beam_width {
+                let Some(Reverse(current)) = candidates.pop() else {
+                    break;
+                };
+                let furthest = results
+                    .peek()
+                    .map(|node| node.dist)
+                    .unwrap_or(OrderedFloat(f32::INFINITY));
+                if current.dist > furthest && results.len() == l_search {
+                    if beam.is_empty() {
+                        candidates.clear();
+                    }
+                    break;
+                }
+                beam.push(current.id);
+            }
+            if beam.is_empty() {
+                break;
+            }
+            self.cache_nodes(source, &image, &beam).await?;
+            let neighbors = {
+                let mut neighbors = Vec::new();
+                for id in &beam {
+                    for neighbor in self.neighbor_ids(&image, *id)? {
+                        if neighbor as usize >= visited.len() || visited[neighbor as usize] {
+                            continue;
+                        }
+                        visited[neighbor as usize] = true;
+                        neighbors.push(neighbor);
+                    }
+                }
+                neighbors
+            };
+            self.cache_nodes(source, &image, &neighbors).await?;
+            for neighbor in neighbors {
+                let (dist, row_id) = self.cached_score(&image, neighbor, code_len, score)?;
+                let candidate = OrderedNode::new(neighbor, dist);
+                let furthest = results
+                    .peek()
+                    .map(|node| node.dist)
+                    .unwrap_or(OrderedFloat(f32::INFINITY));
+                if dist <= furthest || results.len() < l_search {
+                    if self.keep_row(neighbor, row_id, accept_row) {
+                        let hit = OrderedNode::new(row_id, dist);
+                        if results.len() < l_search {
+                            results.push(hit);
+                        } else if hit.dist < furthest {
+                            results.pop();
+                            results.push(hit);
+                        }
+                    }
+                    candidates.push(Reverse(candidate));
+                }
+            }
+        }
+        let mut hits: Vec<OrderedNode<u64>> = results.drain().collect();
+        hits.sort_unstable();
+        disk_hits_to_batch(hits, k, params)
+    }
+
+    fn keep_row(
+        &self,
+        node_id: NodeId,
+        row_id: u64,
+        accept_row: &Arc<dyn Fn(u64) -> bool + Send + Sync>,
+    ) -> bool {
+        !self.inner.deleted.contains(node_id) && accept_row(row_id)
+    }
+
+    async fn cache_nodes(
+        &self,
+        source: &dyn disk::SectorSource,
+        image: &DiskSectorImage,
+        ids: &[NodeId],
+    ) -> Result<()> {
+        let missing = {
+            let cache =
+                self.inner.node_cache.lock().map_err(|_| {
+                    Error::internal("DiskANN node cache lock was poisoned".to_string())
+                })?;
+            disk::sectors_missing(&cache, image, ids)?
+        };
+        for sector_id in missing {
+            let bytes = source.read_sector(sector_id).await?;
+            let mut cache =
+                self.inner.node_cache.lock().map_err(|_| {
+                    Error::internal("DiskANN page cache lock was poisoned".to_string())
+                })?;
+            disk::insert_sector(&mut cache, sector_id, &bytes)?;
+        }
+        Ok(())
+    }
+
+    fn with_cached_node<R>(
+        &self,
+        image: &disk::DiskSectorImage,
+        id: NodeId,
+        use_node: impl FnOnce(crate::vector::diskann::layout::NodeRef<'_>) -> R,
+    ) -> Result<R> {
+        let (sector_id, slot) =
+            crate::vector::diskann::layout::sector_slot(id, image.nodes_per_sector as usize)?;
+        let mut cache = self
+            .inner
+            .node_cache
+            .lock()
+            .map_err(|_| Error::internal("DiskANN page cache lock was poisoned".to_string()))?;
+        let page = cache.get(sector_id).ok_or_else(|| {
+            Error::index(format!(
+                "disk page {sector_id} for node {id} was not cached after its sector was read"
+            ))
+        })?;
+        drop(cache);
+        let node = disk::node_in_sector(
+            page.bytes(),
+            slot,
+            image.node_len as usize,
+            image.max_degree as usize,
+            image.code_len as usize,
+        )?;
+        Ok(use_node(node))
+    }
+
+    fn neighbor_ids(&self, image: &disk::DiskSectorImage, id: NodeId) -> Result<Vec<NodeId>> {
+        self.with_cached_node(image, id, |node| node.neighbors().to_vec())
+    }
+
+    fn cached_score(
+        &self,
+        image: &disk::DiskSectorImage,
+        id: NodeId,
+        code_len: usize,
+        score: &Arc<dyn Fn(&[u8]) -> f32 + Send + Sync>,
+    ) -> Result<(OrderedFloat, u64)> {
+        self.with_cached_node(image, id, |node| {
+            if node.code().len() != code_len {
+                return Err(Error::index(format!(
+                    "disk node {id} code len {} != {code_len}",
+                    node.code().len()
+                )));
+            }
+            Ok((score(node.code()).into(), node.row_id()))
+        })?
+    }
+
+    /// Disk graph with sector placement and no Arrow adjacency loaded.
+    pub fn open_disk_shell(metadata_json: &str) -> Result<Self> {
+        let metadata: VamanaMetadata = serde_json::from_str(metadata_json)
+            .map_err(|e| Error::index(format!("Failed to decode DiskANN metadata: {e}")))?;
+        if metadata.params.storage != DiskannStorageType::Disk {
+            return Err(Error::index(
+                "disk sector search requires storage=disk metadata".to_string(),
+            ));
+        }
+        let (
+            Some(sector_buffer_base),
+            Some(num_sectors),
+            Some(node_len),
+            Some(nodes_per_sector),
+            Some(max_degree),
+            Some(code_len),
+        ) = (
+            metadata.sector_buffer_base,
+            metadata.num_sectors,
+            metadata.node_len,
+            metadata.nodes_per_sector,
+            metadata.max_degree_slots,
+            metadata.code_len,
+        )
+        else {
+            return Err(Error::index(
+                "disk sector metadata is missing placement fields".to_string(),
+            ));
+        };
+        let shell = from_parts(
+            metadata.params,
+            VamanaGraph::Built(VamanaGraphBuilder::with_capacity(0)),
+            metadata.entry_point,
+            metadata.deleted,
+        );
+        Ok(with_placement(
+            shell,
+            DiskPlacement {
+                sector_buffer_base,
+                num_sectors,
+                entry_point: metadata.entry_point,
+                node_len,
+                nodes_per_sector,
+                max_degree,
+                code_len,
+                num_nodes: metadata.num_nodes,
+            },
+        ))
+    }
+
+    /// In-memory sector image for a disk build. `None` for memory layout.
+    pub fn disk_sector_image(&self) -> Option<Arc<DiskSectorImage>> {
+        self.inner.packed.clone()
+    }
+
+    /// Where to range-read sectors after the image has been written to a file.
+    pub fn disk_placement(&self) -> Option<DiskPlacement> {
+        self.inner.placement
+    }
+
     /// Metadata persisted in the Arrow batch schema under [`DISKANN_METADATA_KEY`].
     pub fn metadata(&self) -> VamanaMetadata {
+        let packed = self.inner.packed.as_ref();
+        let placement = self.inner.placement;
         VamanaMetadata {
-            entry_point: self.inner.entry_point,
+            entry_point: packed
+                .map(|image| image.entry_point)
+                .unwrap_or(self.inner.entry_point),
             params: self.inner.params.clone(),
-            node_len: None,
+            node_len: packed.map(|image| image.node_len),
+            nodes_per_sector: packed
+                .map(|image| image.nodes_per_sector)
+                .or_else(|| placement.map(|place| place.nodes_per_sector)),
+            code_len: packed.map(|image| image.code_len),
+            max_degree_slots: packed.map(|image| image.max_degree),
+            sector_buffer_base: placement.map(|place| place.sector_buffer_base),
+            num_sectors: placement.map(|place| place.num_sectors),
             num_nodes: self.len() as u32,
             deleted: self.inner.deleted.clone(),
         }
@@ -139,6 +431,11 @@ impl DeepSizeOf for VamanaCore {
         self.params.deep_size_of_children(context)
             + self.graph.deep_size_of_children(context)
             + self.deleted.serialized_size()
+            + self
+                .packed
+                .as_ref()
+                .map(|image| image.deep_size_of_children(context))
+                .unwrap_or(0)
         // Skipping the visited_generator_queue
     }
 }
@@ -166,6 +463,47 @@ pub(crate) fn from_parts(
             entry_point,
             deleted,
             visited_generator_queue: new_visited_queue(n),
+            packed: None,
+            placement: None,
+            node_cache: Mutex::new(disk::PageCache::new(disk::PAGE_CACHE_BUDGET_BYTES)),
+        }),
+    }
+}
+
+fn with_packed(vamana: Vamana, image: DiskSectorImage) -> Vamana {
+    let inner = vamana.inner.as_ref();
+    Vamana {
+        inner: Arc::new(VamanaCore {
+            params: inner.params.clone(),
+            graph: match &inner.graph {
+                VamanaGraph::Built(graph) => VamanaGraph::Built(graph.clone()),
+                VamanaGraph::Loaded(graph) => VamanaGraph::Loaded(graph.clone()),
+            },
+            entry_point: inner.entry_point,
+            deleted: inner.deleted.clone(),
+            visited_generator_queue: inner.visited_generator_queue.clone(),
+            packed: Some(Arc::new(image)),
+            placement: None,
+            node_cache: Mutex::new(disk::PageCache::new(disk::PAGE_CACHE_BUDGET_BYTES)),
+        }),
+    }
+}
+
+fn with_placement(vamana: Vamana, placement: DiskPlacement) -> Vamana {
+    let inner = vamana.inner.as_ref();
+    Vamana {
+        inner: Arc::new(VamanaCore {
+            params: inner.params.clone(),
+            graph: match &inner.graph {
+                VamanaGraph::Built(graph) => VamanaGraph::Built(graph.clone()),
+                VamanaGraph::Loaded(graph) => VamanaGraph::Loaded(graph.clone()),
+            },
+            entry_point: inner.entry_point,
+            deleted: inner.deleted.clone(),
+            visited_generator_queue: inner.visited_generator_queue.clone(),
+            packed: inner.packed.clone(),
+            placement: Some(placement),
+            node_cache: Mutex::new(disk::PageCache::new(disk::PAGE_CACHE_BUDGET_BYTES)),
         }),
     }
 }
@@ -188,11 +526,6 @@ fn finish(params: DiskannBuildParams, graph: VamanaGraphBuilder, entry_point: No
 pub fn build_vamana(storage: &impl VectorStore, params: DiskannBuildParams) -> Result<Vamana> {
     params.validate()?;
     let kind = prune_kind(storage.distance_type())?;
-    if params.storage == DiskannStorageType::Disk {
-        return Err(Error::not_supported(
-            "DiskANN storage=Disk is not supported in this phase".to_string(),
-        ));
-    }
     let n = storage.len();
     if n > u32::MAX as usize {
         return Err(Error::invalid_input(format!(
@@ -212,7 +545,7 @@ pub fn build_vamana(storage: &impl VectorStore, params: DiskannBuildParams) -> R
     graph.entry_point = entry_point;
 
     if n == 1 {
-        return Ok(finish(params, graph, entry_point));
+        return pack_if_disk(finish(params.clone(), graph, entry_point), &params, storage);
     }
 
     let mut order: Vec<NodeId> = (0..n as NodeId).collect();
@@ -239,7 +572,33 @@ pub fn build_vamana(storage: &impl VectorStore, params: DiskannBuildParams) -> R
         }
     }
 
-    Ok(finish(params, graph, entry_point))
+    pack_if_disk(finish(params.clone(), graph, entry_point), &params, storage)
+}
+
+fn pack_if_disk(
+    built: Vamana,
+    params: &DiskannBuildParams,
+    storage: &impl VectorStore,
+) -> Result<Vamana> {
+    if params.storage != DiskannStorageType::Disk {
+        return Ok(built);
+    }
+    let VamanaGraph::Built(builder) = built.graph() else {
+        return Err(Error::internal(
+            "disk packing requires a freshly built Vamana graph".to_string(),
+        ));
+    };
+    let n = builder.len();
+    let row_ids: Vec<u64> = (0..n as NodeId).map(|id| storage.row_id(id)).collect();
+    let image = disk::pack_disk_graph(
+        &builder.neighbors,
+        built.entry_point(),
+        &[],
+        &row_ids,
+        params.max_degree(),
+        params.page_order,
+    )?;
+    Ok(with_packed(built, image))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -409,10 +768,19 @@ impl Vamana {
         visited_generator: &mut VisitedGenerator,
         dist_calc: &impl DistCalculator,
         storage_len: usize,
-    ) -> Vec<OrderedNode> {
+    ) -> Result<Vec<OrderedNode>> {
+        if let Some(image) = &self.inner.packed {
+            return self.search_packed(image, params, bitset, dist_calc);
+        }
+        if self.params().storage == DiskannStorageType::Disk {
+            return Err(Error::not_supported(
+                "DiskANN storage=disk search needs the sector image or IVF sector buffers"
+                    .to_string(),
+            ));
+        }
         let mut visited = visited_generator.generate(storage_len.max(1));
         let mut scratch = SearchScratch::new();
-        vamana_search(
+        Ok(vamana_search(
             self.graph(),
             self.entry_point(),
             dist_calc,
@@ -421,7 +789,40 @@ impl Vamana {
             self.params().prefetch_distance,
             &mut visited,
             &mut scratch,
-        )
+        ))
+    }
+
+    fn search_packed(
+        &self,
+        image: &DiskSectorImage,
+        params: &DiskannQueryParams,
+        bitset: Option<&Visited>,
+        dist_calc: &impl DistCalculator,
+    ) -> Result<Vec<OrderedNode>> {
+        let new_to_old = image.new_to_old.clone();
+        let mut cache = self
+            .inner
+            .node_cache
+            .lock()
+            .map_err(|_| Error::internal("DiskANN node cache lock was poisoned".to_string()))?;
+        let hits = disk::disk_search_memory(
+            &mut cache,
+            image,
+            params.l_search,
+            params.beam_width.max(1),
+            |new_id| {
+                let old = new_to_old[new_id as usize];
+                dist_calc.distance(old)
+            },
+            |new_id| {
+                let old = new_to_old[new_id as usize];
+                bitset.map(|bits| bits.contains(old)).unwrap_or(true)
+            },
+        )?;
+        Ok(hits
+            .into_iter()
+            .map(|hit| OrderedNode::new(new_to_old[hit.id as usize], hit.dist))
+            .collect())
     }
 
     fn flat_search(
@@ -523,7 +924,7 @@ impl Vamana {
                 &mut search_generator,
                 dist_calc,
                 storage.len(),
-            )
+            )?
         } else {
             let mut keep = prefilter_generator.generate(storage.len());
             if prefilter.is_empty() {
@@ -550,7 +951,7 @@ impl Vamana {
                     &mut search_generator,
                     dist_calc,
                     storage.len(),
-                )
+                )?
             } else if remained < self.len() * 10 / 100 {
                 self.flat_search(k, keep, params, dist_calc)
             } else {
@@ -560,7 +961,7 @@ impl Vamana {
                     &mut search_generator,
                     dist_calc,
                     storage.len(),
-                )
+                )?
             }
         };
 
@@ -569,6 +970,29 @@ impl Vamana {
 
         results_to_batch(results, storage, k, params)
     }
+}
+
+fn disk_hits_to_batch(
+    results: Vec<OrderedNode<u64>>,
+    k: usize,
+    params: &DiskannQueryParams,
+) -> Result<RecordBatch> {
+    let lower: OrderedFloat = params.lower_bound.unwrap_or(f32::MIN).into();
+    let upper: OrderedFloat = params.upper_bound.unwrap_or(f32::MAX).into();
+    let (row_ids, dists): (Vec<_>, Vec<_>) = results
+        .into_iter()
+        .filter(|hit| hit.dist >= lower && hit.dist < upper)
+        .map(|hit| (hit.id, hit.dist.0))
+        .unique_by(|hit| hit.0)
+        .take(k)
+        .unzip();
+    Ok(RecordBatch::try_new(
+        VECTOR_RESULT_SCHEMA.clone(),
+        vec![
+            Arc::new(Float32Array::from(dists)),
+            Arc::new(UInt64Array::from(row_ids)),
+        ],
+    )?)
 }
 
 pub(crate) fn results_to_batch(
@@ -607,12 +1031,46 @@ impl IvfSubIndex for Vamana {
         }
 
         let (loaded, metadata) = decode_graph(data)?;
-        Ok(from_parts(
-            metadata.params,
+        let loaded = from_parts(
+            metadata.params.clone(),
             VamanaGraph::Loaded(Arc::new(loaded)),
             metadata.entry_point,
-            metadata.deleted,
-        ))
+            metadata.deleted.clone(),
+        );
+        if metadata.params.storage != DiskannStorageType::Disk {
+            return Ok(loaded);
+        }
+        let placement = match (
+            metadata.sector_buffer_base,
+            metadata.num_sectors,
+            metadata.node_len,
+            metadata.nodes_per_sector,
+            metadata.max_degree_slots,
+            metadata.code_len,
+        ) {
+            (
+                Some(sector_buffer_base),
+                Some(num_sectors),
+                Some(node_len),
+                Some(nodes_per_sector),
+                Some(max_degree),
+                Some(code_len),
+            ) => Some(DiskPlacement {
+                sector_buffer_base,
+                num_sectors,
+                entry_point: metadata.entry_point,
+                node_len,
+                nodes_per_sector,
+                max_degree,
+                code_len,
+                num_nodes: metadata.num_nodes,
+            }),
+            _ => None,
+        };
+        Ok(match placement {
+            Some(placement) => with_placement(loaded, placement),
+            None => loaded,
+        })
     }
 
     fn name() -> &'static str {
@@ -625,6 +1083,93 @@ impl IvfSubIndex for Vamana {
 
     fn index_on_full_precision() -> bool {
         true
+    }
+
+    fn disk_sector_image(&self) -> Option<Arc<DiskSectorImage>> {
+        Vamana::disk_sector_image(self)
+    }
+
+    fn disk_placement(&self) -> Option<DiskPlacement> {
+        Vamana::disk_placement(self)
+    }
+
+    fn stores_quantization_in_graph(params: &DiskannBuildParams) -> bool {
+        params.storage == DiskannStorageType::Disk
+    }
+
+    fn with_disk_records(self, codes: Vec<Vec<u8>>) -> Result<Self> {
+        let image = self.inner.packed.as_ref().ok_or_else(|| {
+            Error::internal(
+                "disk RQ records require a packed sector image from a disk build".to_string(),
+            )
+        })?;
+        let n = image.num_nodes as usize;
+        if n == 0 {
+            return Ok(self);
+        }
+        if codes.len() != n {
+            return Err(Error::invalid_input(format!(
+                "disk RQ records {} != graph nodes {n}",
+                codes.len()
+            )));
+        }
+        let VamanaGraph::Built(graph) = &self.inner.graph else {
+            return Err(Error::internal(
+                "disk RQ records can only be packed onto a freshly built graph".to_string(),
+            ));
+        };
+        let mut old_row_ids = vec![0u64; n];
+        for (new_id, &old_id) in image.new_to_old.iter().enumerate() {
+            let old_id = old_id as usize;
+            if old_id >= n {
+                return Err(Error::index(format!(
+                    "new_to_old id {old_id} is outside {n} nodes"
+                )));
+            }
+            old_row_ids[old_id] = image.row_ids[new_id];
+        }
+        let entry_old = *image
+            .new_to_old
+            .get(image.entry_point as usize)
+            .ok_or_else(|| {
+                Error::index(format!(
+                    "disk entry {} is outside the id map of {n} nodes",
+                    image.entry_point
+                ))
+            })?;
+        let packed = disk::pack_disk_graph(
+            &graph.neighbors,
+            entry_old,
+            &codes,
+            &old_row_ids,
+            image.max_degree as usize,
+            self.inner.params.page_order,
+        )?;
+        Ok(with_packed(self, packed))
+    }
+
+    fn search_from_source(
+        &self,
+        source: &dyn disk::SectorSource,
+        k: usize,
+        l_search: usize,
+        beam_width: usize,
+        lower_bound: Option<f32>,
+        upper_bound: Option<f32>,
+        score: Arc<dyn Fn(&[u8]) -> f32 + Send + Sync>,
+        accept_row: Arc<dyn Fn(u64) -> bool + Send + Sync>,
+    ) -> impl std::future::Future<Output = Result<RecordBatch>> + Send {
+        async move {
+            let params = DiskannQueryParams {
+                l_search,
+                lower_bound,
+                upper_bound,
+                dist_q_c: 0.0,
+                approx_mode: crate::vector::ApproxMode::Normal,
+                beam_width,
+            };
+            Vamana::search_from_source(self, source, k, &params, &score, &accept_row).await
+        }
     }
 
     fn schema() -> arrow_schema::SchemaRef {
@@ -699,6 +1244,11 @@ impl IvfSubIndex for Vamana {
     }
 
     fn to_batch(&self) -> Result<RecordBatch> {
+        if self.inner.packed.is_some() {
+            // Neighbors and row ids live in sectors. The Arrow batch only carries
+            // metadata; its row count is not the partition cardinality.
+            return encode_graph(&VamanaGraphBuilder::with_capacity(0), &self.metadata());
+        }
         match &self.inner.graph {
             VamanaGraph::Loaded(graph) => {
                 let metadata = serde_json::to_string(&self.metadata())
@@ -886,6 +1436,7 @@ mod tests {
             upper_bound: None,
             dist_q_c: 0.0,
             approx_mode: crate::vector::ApproxMode::Normal,
+            beam_width: 1,
         }
     }
 
@@ -1064,6 +1615,35 @@ mod tests {
     #[test]
     fn index_on_full_precision_is_true() {
         assert!(Vamana::index_on_full_precision());
+    }
+
+    #[test]
+    fn disk_build_preserves_row_ids_and_searches() {
+        use crate::vector::diskann::DiskannStorageType;
+
+        const N: usize = 40;
+        const DIM: usize = 8;
+        let (fsl, store) = l2_store(N, DIM);
+        let disk_params = DiskannBuildParams::default()
+            .with_r(8)
+            .with_l_build(16)
+            .with_storage(DiskannStorageType::Disk);
+        let disk = Vamana::index_vectors(&store, disk_params.clone()).unwrap();
+        let image = disk
+            .disk_sector_image()
+            .expect("disk build keeps a sector image");
+        assert_eq!(image.num_nodes as usize, N);
+        assert_eq!(image.bytes.len() % 4096, 0);
+        for (new_id, old_id) in image.new_to_old.iter().enumerate() {
+            assert_eq!(image.row_ids[new_id], store.row_id(*old_id));
+        }
+        let memory =
+            Vamana::index_vectors(&store, disk_params.with_storage(DiskannStorageType::Memory))
+                .unwrap();
+        let query = fsl.value(0);
+        let disk_ids = search_row_ids(&disk, &store, query.clone(), 5, 20);
+        let memory_ids = search_row_ids(&memory, &store, query, 5, 20);
+        assert_eq!(disk_ids[0], memory_ids[0]);
     }
 
     fn top1_id_and_dist(batch: &RecordBatch) -> (u64, f32) {

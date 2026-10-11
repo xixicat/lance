@@ -18,7 +18,7 @@ use rayon::prelude::*;
 
 use crate::vector::bq::storage::{
     RABIT_CODE_COLUMN, RABIT_METADATA_KEY, RabitQuantizationMetadata, RabitQuantizationStorage,
-    RabitQueryEstimator, rabit_binary_code_field, rabit_ex_code_field,
+    RabitQueryEstimator, rabit_binary_code_field, rabit_ex_code_field, rq_disk_record_scorer,
 };
 use crate::vector::bq::transform::{
     ADD_FACTORS_FIELD, ERROR_FACTORS_FIELD, EX_ADD_FACTORS_FIELD, EX_SCALE_FACTORS_FIELD,
@@ -870,6 +870,24 @@ impl Quantization for RabitQuantizer {
             fields.push(EX_SCALE_FACTORS_FIELD.clone());
         }
         fields
+    }
+
+    fn disk_record_scorer(
+        metadata: &Self::Metadata,
+        distance_type: lance_linalg::distance::DistanceType,
+        query: &dyn Array,
+        dist_q_c: f32,
+        residual_centroid: Option<&dyn Array>,
+        approx_mode: crate::vector::ApproxMode,
+    ) -> Result<Arc<dyn Fn(&[u8]) -> f32 + Send + Sync>> {
+        rq_disk_record_scorer(
+            metadata,
+            distance_type,
+            query,
+            dist_q_c,
+            residual_centroid,
+            approx_mode,
+        )
     }
 }
 

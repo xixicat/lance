@@ -514,7 +514,13 @@ impl VectorIndexParams {
             (2, _, Some(StageParams::Hnsw(_))) => IndexType::IvfHnswFlat,
             (3, Some(StageParams::Hnsw(_)), Some(StageParams::PQ(_))) => IndexType::IvfHnswPq,
             (3, Some(StageParams::Hnsw(_)), Some(StageParams::SQ(_))) => IndexType::IvfHnswSq,
-            (3, Some(StageParams::Diskann(_)), Some(StageParams::RQ(_))) => IndexType::IvfDiskannRq,
+            (3, Some(StageParams::Diskann(diskann)), Some(StageParams::RQ(_))) => {
+                if diskann.storage == lance_index::vector::diskann::DiskannStorageType::Disk {
+                    IndexType::IvfDiskannRq
+                } else {
+                    IndexType::IvfDiskannMemRq
+                }
+            }
             _ => IndexType::Vector,
         }
     }
@@ -575,7 +581,10 @@ async fn prepare_vector_segment_build(
     }
 
     let index_type = params.index_type();
-    if matches!(index_type, IndexType::IvfRq | IndexType::IvfDiskannRq) {
+    if matches!(
+        index_type,
+        IndexType::IvfRq | IndexType::IvfDiskannRq | IndexType::IvfDiskannMemRq
+    ) {
         let Some(StageParams::RQ(rq_params)) = stages.last() else {
             return Err(Error::index(format!(
                 "{mode}: invalid stages: {:?}",
@@ -969,7 +978,7 @@ pub(crate) async fn build_distributed_vector_index(
             return Ok((segment_uuid, summary.files));
         }
 
-        IndexType::IvfDiskannRq => {
+        IndexType::IvfDiskannRq | IndexType::IvfDiskannMemRq => {
             reject_diskann_binary_input(&element_type, params.metric_type)?;
             let StageParams::Diskann(diskann_params) = &stages[1] else {
                 return Err(Error::index(format!(
@@ -1238,7 +1247,7 @@ async fn build_vector_index_impl(
                 .await?;
             Ok(summary.files)
         }
-        IndexType::IvfDiskannRq => {
+        IndexType::IvfDiskannRq | IndexType::IvfDiskannMemRq => {
             reject_diskann_binary_input(&element_type, params.metric_type)?;
             let StageParams::Diskann(diskann_params) = &stages[1] else {
                 return Err(Error::index(format!(
@@ -2259,7 +2268,25 @@ fn vector_index_type(index: &dyn VectorIndex) -> IndexType {
         (SubIndexType::Hnsw, QuantizationType::Product) => IndexType::IvfHnswPq,
         (SubIndexType::Hnsw, QuantizationType::Scalar) => IndexType::IvfHnswSq,
         (SubIndexType::Hnsw, QuantizationType::Rabit) => IndexType::Vector,
-        (SubIndexType::Diskann, QuantizationType::Rabit) => IndexType::IvfDiskannRq,
+        (SubIndexType::Diskann, QuantizationType::Rabit) => {
+            if index
+                .statistics()
+                .ok()
+                .and_then(|stats| {
+                    stats
+                        .get("sub_index")
+                        .and_then(|sub| sub.get("params"))
+                        .and_then(|params| params.get("storage"))
+                        .and_then(|storage| storage.as_str())
+                        .map(|storage| storage.eq_ignore_ascii_case("disk"))
+                })
+                .unwrap_or(false)
+            {
+                IndexType::IvfDiskannRq
+            } else {
+                IndexType::IvfDiskannMemRq
+            }
+        }
         (SubIndexType::Diskann, _) => IndexType::Vector,
     }
 }
@@ -2376,7 +2403,7 @@ mod tests {
     use lance_datagen::{BatchCount, RowCount, array};
     use lance_file::writer::FileWriterOptions;
     use lance_index::metrics::NoOpMetricsCollector;
-    use lance_index::vector::diskann::DiskannBuildParams;
+    use lance_index::vector::diskann::{DiskannBuildParams, DiskannStorageType};
     use lance_linalg::distance::MetricType;
 
     /// `open_index_file` skips the HEAD when the size is known and still falls
@@ -4083,13 +4110,21 @@ mod tests {
 
     #[test]
     fn ivf_diskann_rq_index_type() {
-        let p = VectorIndexParams::with_ivf_diskann_rq_params(
+        let memory = VectorIndexParams::with_ivf_diskann_rq_params(
             MetricType::L2,
             IvfBuildParams::default(),
             DiskannBuildParams::default(),
             RQBuildParams::default(),
         );
-        assert_eq!(p.index_type(), IndexType::IvfDiskannRq);
+        assert_eq!(memory.index_type(), IndexType::IvfDiskannMemRq);
+
+        let disk = VectorIndexParams::with_ivf_diskann_rq_params(
+            MetricType::L2,
+            IvfBuildParams::default(),
+            DiskannBuildParams::default().with_storage(DiskannStorageType::Disk),
+            RQBuildParams::default(),
+        );
+        assert_eq!(disk.index_type(), IndexType::IvfDiskannRq);
     }
 
     #[tokio::test]

@@ -31,7 +31,7 @@ use lance_index::scalar::{
 };
 use lance_index::vector::{
     bq::{RABIT_MAX_NUM_BITS, RABIT_MIN_NUM_BITS, RQBuildParams, validate_supported_rq_num_bits},
-    diskann::DiskannBuildParams,
+    diskann::{DiskannBuildParams, DiskannStorageType},
     hnsw::builder::HnswBuildParams,
     ivf::IvfBuildParams,
     pq::PQBuildParams,
@@ -2347,6 +2347,7 @@ impl DirectoryNamespace {
             "IVF_SQ" => Ok(IndexType::IvfSq),
             "IVF_RQ" => Ok(IndexType::IvfRq),
             "IVF_DISKANN_RQ" => Ok(IndexType::IvfDiskannRq),
+            "IVF_DISKANN_MEM_RQ" => Ok(IndexType::IvfDiskannMemRq),
             "IVF_HNSW_FLAT" => Ok(IndexType::IvfHnswFlat),
             "IVF_HNSW_SQ" => Ok(IndexType::IvfHnswSq),
             "IVF_HNSW_PQ" => Ok(IndexType::IvfHnswPq),
@@ -2460,7 +2461,7 @@ impl DirectoryNamespace {
                     SQBuildParams::default(),
                 ),
             },
-            IndexType::IvfRq | IndexType::IvfDiskannRq => {
+            IndexType::IvfRq | IndexType::IvfDiskannRq | IndexType::IvfDiskannMemRq => {
                 let rq_params = if let Some(requested_num_bits) = request.num_bits {
                     let invalid_num_bits = || NamespaceError::InvalidInput {
                         message: format!(
@@ -2476,11 +2477,19 @@ impl DirectoryNamespace {
                     RQBuildParams::default()
                 };
                 let metric_type = Self::parse_metric_type(request.distance_type.as_deref())?;
-                let params = if index_type == IndexType::IvfDiskannRq {
+                let params = if matches!(
+                    index_type,
+                    IndexType::IvfDiskannRq | IndexType::IvfDiskannMemRq
+                ) {
+                    let storage = if index_type == IndexType::IvfDiskannRq {
+                        DiskannStorageType::Disk
+                    } else {
+                        DiskannStorageType::Memory
+                    };
                     VectorIndexParams::with_ivf_diskann_rq_params(
                         metric_type,
                         IvfBuildParams::default(),
-                        DiskannBuildParams::default(),
+                        DiskannBuildParams::default().with_storage(storage),
                         rq_params,
                     )
                 } else {

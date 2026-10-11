@@ -40,6 +40,7 @@ pub enum SupportedIvfIndexType {
     IvfHnswPq,
     IvfHnswSq,
     IvfDiskannRq,
+    IvfDiskannMemRq,
 }
 
 impl SupportedIvfIndexType {
@@ -54,6 +55,7 @@ impl SupportedIvfIndexType {
             Self::IvfHnswPq => "IVF_HNSW_PQ",
             Self::IvfHnswSq => "IVF_HNSW_SQ",
             Self::IvfDiskannRq => "IVF_DISKANN_RQ",
+            Self::IvfDiskannMemRq => "IVF_DISKANN_MEM_RQ",
         }
     }
 
@@ -70,6 +72,7 @@ impl SupportedIvfIndexType {
             "IVF_HNSW_PQ" => Some(Self::IvfHnswPq),
             "IVF_HNSW_SQ" => Some(Self::IvfHnswSq),
             "IVF_DISKANN_RQ" => Some(Self::IvfDiskannRq),
+            "IVF_DISKANN_MEM_RQ" => Some(Self::IvfDiskannMemRq),
             _ => None,
         }
     }

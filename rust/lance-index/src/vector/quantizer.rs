@@ -62,6 +62,21 @@ pub trait Quantization:
     fn extra_fields(&self) -> Vec<Field> {
         vec![]
     }
+
+    /// Score one inline disk RQ record. The default rejects quantizers that
+    /// keep their codes in a separate matrix.
+    fn disk_record_scorer(
+        _metadata: &Self::Metadata,
+        _distance_type: DistanceType,
+        _query: &dyn Array,
+        _dist_q_c: f32,
+        _residual_centroid: Option<&dyn Array>,
+        _approx_mode: crate::vector::ApproxMode,
+    ) -> Result<Arc<dyn Fn(&[u8]) -> f32 + Send + Sync>> {
+        Err(Error::not_supported(
+            "this quantizer has no per-node disk distance".to_string(),
+        ))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -325,6 +340,14 @@ pub trait QuantizerStorage: Clone + Sized + DeepSizeOf + VectorStore {
         metadata: &Self::Metadata,
         frag_reuse_index: Option<Arc<FragReuseIndex>>,
     ) -> Result<Self>;
+
+    /// Per-row bytes to store inside a disk graph node. Default: this storage
+    /// has no such record.
+    fn export_disk_records(&self) -> Result<Vec<Vec<u8>>> {
+        Err(Error::not_supported(
+            "this quantization storage has no per-node disk records".to_string(),
+        ))
+    }
 }
 
 /// Loader to load partitioned [VectorStore] from disk.

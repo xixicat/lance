@@ -3925,6 +3925,7 @@ class LanceDataset(pa.dataset.Dataset):
             "IVF_HNSW_SQ",
             "IVF_RQ",
             "IVF_DISKANN_RQ",
+            "IVF_DISKANN_MEM_RQ",
         ]
         if index_type not in valid_index_types:
             raise NotImplementedError(
@@ -4251,7 +4252,8 @@ class LanceDataset(pa.dataset.Dataset):
         index_type : str
             The type of the index.
             ``"IVF_PQ"``, ``"IVF_HNSW_PQ"``, ``"IVF_HNSW_SQ"``, ``"IVF_RQ"``,
-            and ``"IVF_DISKANN_RQ"`` are among the supported types.
+            ``"IVF_DISKANN_RQ"`` (on-disk sectors), and ``"IVF_DISKANN_MEM_RQ"``
+            (in-memory adjacency) are among the supported types.
         name : str, optional
             The index name. If not provided, it will be generated from the
             column name.
@@ -4379,7 +4381,12 @@ class LanceDataset(pa.dataset.Dataset):
             - num_bits
                 The number of bits for RQ (Rabit Quantization). Default is 5.
 
-        Optional parameters for `IVF_DISKANN_RQ`:
+        Optional parameters for `IVF_DISKANN_RQ` and `IVF_DISKANN_MEM_RQ`:
+
+            ``IVF_DISKANN_RQ`` stores the graph in 4KB sectors.
+            ``IVF_DISKANN_MEM_RQ`` stores adjacency lists in memory.
+            The index type selects the layout. A ``diskann.storage`` value
+            that disagrees with the type is replaced by the type.
 
             - num_bits
                 The number of bits for RQ (Rabit Quantization). Default is 1.
@@ -4396,6 +4403,11 @@ class LanceDataset(pa.dataset.Dataset):
                 - max_occlusion_size: occlusion candidate cap. Default 750.
                 - prefetch_distance: optional prefetch distance during build.
                 - storage: ``"memory"`` or ``"disk"``. Default ``"memory"``.
+                - page_order: ``"identity"`` or ``"neighbor_first"``. Used when
+                  ``storage`` is ``"disk"``. ``"identity"`` (default) keeps
+                  build-time node ids. ``"neighbor_first"`` fills each 4KB
+                  page from the entry point so neighbors share pages, then
+                  renumbers node ids into that order.
 
                 Search candidate size ``l_search`` is taken from the existing
                 nearest ``ef`` parameter (default ``k + k/2``). Hamming distance

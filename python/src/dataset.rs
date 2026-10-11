@@ -83,7 +83,7 @@ use lance_index::{
     scalar::{FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams},
     vector::{
         ApproxMode, DEFAULT_QUERY_PARALLELISM, Query as VectorQuery,
-        diskann::{DiskannBuildParams, DiskannStorageType},
+        diskann::{DiskannBuildParams, DiskannPageOrder, DiskannStorageType},
         hnsw::builder::HnswBuildParams,
         ivf::IvfBuildParams,
         pq::PQBuildParams,
@@ -2552,8 +2552,10 @@ impl Dataset {
             "RTREE" => IndexType::RTree,
             "INVERTED" | "FTS" => IndexType::Inverted,
             "FM" => IndexType::Fm,
-            "IVF_FLAT" | "IVF_PQ" | "IVF_SQ" | "IVF_RQ" | "IVF_DISKANN_RQ" | "IVF_HNSW_FLAT"
-            | "IVF_HNSW_PQ" | "IVF_HNSW_SQ" => IndexType::Vector,
+            "IVF_FLAT" | "IVF_PQ" | "IVF_SQ" | "IVF_RQ" | "IVF_DISKANN_RQ"
+            | "IVF_DISKANN_MEM_RQ" | "IVF_HNSW_FLAT" | "IVF_HNSW_PQ" | "IVF_HNSW_SQ" => {
+                IndexType::Vector
+            }
             _ => {
                 return Err(PyValueError::new_err(format!(
                     "Index type '{index_type}' is not supported."
@@ -4958,7 +4960,7 @@ pub fn get_write_params(
 }
 
 const DISKANN_PARAM_KEYS: &str = "'r', 'l_build', 'alpha', 'max_backedges', 'num_iterations', \
-     'use_medoid', 'max_occlusion_size', 'prefetch_distance', 'storage'";
+     'use_medoid', 'max_occlusion_size', 'prefetch_distance', 'storage', 'page_order'";
 
 fn parse_diskann_build_params(kwargs: Option<&Bound<PyDict>>) -> PyResult<DiskannBuildParams> {
     let Some(kwargs) = kwargs else {
@@ -5010,6 +5012,7 @@ fn parse_diskann_build_params(kwargs: Option<&Bound<PyDict>>) -> PyResult<Diskan
     let mut prefetch_distance = None;
     let mut prefetch_distance_set = false;
     let mut storage = None;
+    let mut page_order = None;
 
     for (key, value) in items {
         match key.as_str() {
@@ -5039,6 +5042,13 @@ fn parse_diskann_build_params(kwargs: Option<&Bound<PyDict>>) -> PyResult<Diskan
                         )));
                     }
                 });
+            }
+            "page_order" => {
+                let order: String = value.extract()?;
+                page_order = Some(
+                    DiskannPageOrder::parse(&order.to_ascii_lowercase())
+                        .map_err(|err| PyValueError::new_err(err.to_string()))?,
+                );
             }
             other => {
                 return Err(PyValueError::new_err(format!(
@@ -5077,6 +5087,9 @@ fn parse_diskann_build_params(kwargs: Option<&Bound<PyDict>>) -> PyResult<Diskan
     }
     if let Some(storage) = storage {
         params = params.with_storage(storage);
+    }
+    if let Some(page_order) = page_order {
+        params = params.with_page_order(page_order);
     }
     Ok(params)
 }
@@ -5277,12 +5290,19 @@ fn prepare_vector_index_params(
             m_type, ivf_params, rq_params,
         ))),
 
-        "IVF_DISKANN_RQ" => Ok(Box::new(VectorIndexParams::with_ivf_diskann_rq_params(
-            m_type,
-            ivf_params,
-            diskann_params,
-            rq_params,
-        ))),
+        "IVF_DISKANN_RQ" | "IVF_DISKANN_MEM_RQ" => {
+            let storage = if index_type == "IVF_DISKANN_RQ" {
+                lance_index::vector::diskann::DiskannStorageType::Disk
+            } else {
+                lance_index::vector::diskann::DiskannStorageType::Memory
+            };
+            Ok(Box::new(VectorIndexParams::with_ivf_diskann_rq_params(
+                m_type,
+                ivf_params,
+                diskann_params.with_storage(storage),
+                rq_params,
+            )))
+        }
 
         "IVF_HNSW_FLAT" => Ok(Box::new(VectorIndexParams::ivf_hnsw(
             m_type,

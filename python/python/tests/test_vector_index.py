@@ -1353,6 +1353,26 @@ def test_create_ivf_rq_mostly_null():
     assert result.num_rows == 10
 
 
+def test_create_ivf_diskann_mem_rq_index():
+    ds = lance.write_dataset(create_table(nvec=256, ndim=16), "memory://")
+    ds = ds.create_index(
+        "vector",
+        index_type="IVF_DISKANN_MEM_RQ",
+        num_partitions=2,
+        num_bits=1,
+        diskann={"r": 16, "l_build": 50},
+    )
+    assert ds.describe_indices()[0].field_names == ["vector"]
+    stats = ds.stats.index_stats("vector_idx")
+    assert stats["index_type"] == "IVF_DISKANN_MEM_RQ"
+
+    q = np.random.randn(16).astype(np.float32)
+    result = ds.to_table(
+        nearest={"column": "vector", "q": q, "k": 10},
+    )
+    assert result.num_rows == 10
+
+
 def test_create_ivf_diskann_rq_index():
     ds = lance.write_dataset(create_table(nvec=256, ndim=16), "memory://")
     ds = ds.create_index(

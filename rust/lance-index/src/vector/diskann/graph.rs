@@ -12,6 +12,7 @@ use crate::vector::graph::BorrowingGraph;
 use lance_core::deepsize::DeepSizeOf;
 
 /// In-memory Vamana graph under construction.
+#[derive(Clone)]
 pub struct VamanaGraphBuilder {
     pub neighbors: Vec<Vec<NodeId>>,
     pub entry_point: NodeId,
@@ -115,6 +116,7 @@ impl DeepSizeOf for LoadedVamanaGraph {
 }
 
 /// Vamana adjacency held by [`super::builder::Vamana`].
+#[derive(Clone)]
 pub enum VamanaGraph {
     /// In-memory graph produced by [`super::builder::build_vamana`].
     Built(VamanaGraphBuilder),

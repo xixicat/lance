@@ -1177,6 +1177,7 @@ fn inner_create_index<'local>(
         | IndexType::IvfPq
         | IndexType::IvfRq
         | IndexType::IvfDiskannRq
+        | IndexType::IvfDiskannMemRq
         | IndexType::IvfHnswSq
         | IndexType::IvfHnswPq
         | IndexType::IvfHnswFlat => {

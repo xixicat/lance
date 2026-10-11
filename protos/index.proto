@@ -244,6 +244,10 @@ message DiskannParameters {
   optional uint32 prefetch_distance = 8;
   // Physical graph storage layout: "memory" or "disk". Disk is still NotSupported at build.
   string storage = 9; // "memory" | "disk"; disk still NotSupported at build
+  // How nodes are ordered into 4KB sectors when storage is "disk".
+  // Absent or "": "identity" (keep build-time node ids).
+  // "neighbor_first": greedy page fill from the entry point, then renumber.
+  string page_order = 10;
 }
 
 // Hierarchical Navigable Small World (HNSW) parameters, used as an optional configuration for IVF indexes.

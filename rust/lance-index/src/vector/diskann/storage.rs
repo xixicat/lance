@@ -17,7 +17,7 @@ use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
 use super::graph::LoadedVamanaGraph;
-use super::params::{DiskannBuildParams, DiskannStorageType};
+use super::params::DiskannBuildParams;
 use super::{DISKANN_METADATA_KEY, NodeId, VECTOR_ID_COL, VECTOR_ID_FIELD};
 use crate::vector::graph::{BorrowingGraph, DISTS_FIELD, NEIGHBORS_COL, NEIGHBORS_FIELD};
 
@@ -124,6 +124,20 @@ pub struct VamanaMetadata {
     pub params: DiskannBuildParams,
     /// Packed on-disk slot width. Memory layout leaves this `None`.
     pub node_len: Option<u32>,
+    /// Nodes stored in one 4KB sector. Set only for `storage=disk`.
+    #[serde(default)]
+    pub nodes_per_sector: Option<u32>,
+    /// Inline code bytes per node. `Some(0)` is adjacency-only.
+    #[serde(default)]
+    pub code_len: Option<u32>,
+    /// Neighbor slots reserved in each disk record (`max_degree`, not `r`).
+    #[serde(default)]
+    pub max_degree_slots: Option<u32>,
+    /// First global-buffer index of sector 0. One sector per buffer after that.
+    #[serde(default)]
+    pub sector_buffer_base: Option<u32>,
+    #[serde(default)]
+    pub num_sectors: Option<u32>,
     pub num_nodes: u32,
     /// Soft-deleted partition-local node ids. Empty after a static build.
     #[serde(with = "deleted_bitmap_serde")]
@@ -177,6 +191,23 @@ pub fn encode_graph(graph: &impl BorrowingGraph, meta: &VamanaMetadata) -> Resul
     )?)
 }
 
+/// Fill the global-buffer coordinates on a disk metadata JSON string.
+pub fn assign_disk_buffers(
+    metadata_json: &str,
+    sector_buffer_base: u32,
+    num_sectors: u32,
+) -> Result<String> {
+    let mut metadata: VamanaMetadata = serde_json::from_str(metadata_json).map_err(|e| {
+        Error::index(format!(
+            "Failed to decode DiskANN metadata before buffer assign: {e}"
+        ))
+    })?;
+    metadata.sector_buffer_base = Some(sector_buffer_base);
+    metadata.num_sectors = Some(num_sectors);
+    serde_json::to_string(&metadata)
+        .map_err(|e| Error::index(format!("Failed to encode DiskANN metadata: {e}")))
+}
+
 /// Decode a batch written by [`encode_graph`] into an Arrow-backed graph.
 pub fn decode_graph(batch: RecordBatch) -> Result<(LoadedVamanaGraph, VamanaMetadata)> {
     let metadata_json = batch
@@ -189,12 +220,6 @@ pub fn decode_graph(batch: RecordBatch) -> Result<(LoadedVamanaGraph, VamanaMeta
             "Failed to decode DiskANN metadata: {e}, json: {metadata_json}"
         ))
     })?;
-
-    if metadata.params.storage == DiskannStorageType::Disk {
-        return Err(Error::not_supported(
-            "DiskANN storage=Disk is not supported in this phase".to_string(),
-        ));
-    }
 
     let n = batch.num_rows();
     let ids = batch
@@ -256,6 +281,11 @@ mod tests {
             entry_point: 1,
             params: DiskannBuildParams::default(),
             node_len: None,
+            nodes_per_sector: None,
+            code_len: None,
+            max_degree_slots: None,
+            sector_buffer_base: None,
+            num_sectors: None,
             num_nodes: 4,
             deleted: RoaringBitmap::new(),
         };
@@ -317,6 +347,11 @@ mod tests {
             entry_point: 0,
             params: DiskannBuildParams::default(),
             node_len: None,
+            nodes_per_sector: None,
+            code_len: None,
+            max_degree_slots: None,
+            sector_buffer_base: None,
+            num_sectors: None,
             num_nodes: 0,
             deleted: RoaringBitmap::new(),
         };
@@ -335,14 +370,18 @@ mod tests {
     }
 
     #[test]
-    fn decode_rejects_disk_storage() {
-        use lance_core::Error;
-
+    fn decode_disk_storage_keeps_metadata() {
         let (graph, mut meta) = sample_graph();
         meta.params = meta.params.with_storage(DiskannStorageType::Disk);
+        meta.node_len = Some(156);
+        meta.nodes_per_sector = Some(26);
+        meta.sector_buffer_base = Some(3);
+        meta.num_sectors = Some(1);
         let batch = encode_graph(&graph, &meta).unwrap();
-        let err = decode_graph(batch).unwrap_err();
-        assert!(matches!(err, Error::NotSupported { .. }));
+        let (_, loaded) = decode_graph(batch).unwrap();
+        assert_eq!(loaded.params.storage, DiskannStorageType::Disk);
+        assert_eq!(loaded.sector_buffer_base, Some(3));
+        assert_eq!(loaded.num_sectors, Some(1));
     }
 
     #[test]

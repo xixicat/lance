@@ -974,6 +974,7 @@ async fn merge_partial_vector_auxiliary_files_inner(
                     "IVF_HNSW_PQ" => SupportedIvfIndexType::IvfHnswPq,
                     "IVF_HNSW_SQ" => SupportedIvfIndexType::IvfHnswSq,
                     "IVF_DISKANN_RQ" => SupportedIvfIndexType::IvfDiskannRq,
+                    "IVF_DISKANN_MEM_RQ" => SupportedIvfIndexType::IvfDiskannMemRq,
                     other => {
                         return Err(Error::index(format!(
                             "Unsupported index type in shard index.idx: {}",
@@ -1103,7 +1104,9 @@ async fn merge_partial_vector_auxiliary_files_inner(
                     v2w_opt = Some(w);
                 }
             }
-            SupportedIvfIndexType::IvfRq | SupportedIvfIndexType::IvfDiskannRq => {
+            SupportedIvfIndexType::IvfRq
+            | SupportedIvfIndexType::IvfDiskannRq
+            | SupportedIvfIndexType::IvfDiskannMemRq => {
                 let rq_json = if let Some(rq_json) = reader
                     .metadata()
                     .file_schema
@@ -1604,7 +1607,9 @@ async fn merge_partial_vector_auxiliary_files_inner(
                     .await?;
             }
         }
-        SupportedIvfIndexType::IvfRq | SupportedIvfIndexType::IvfDiskannRq => {
+        SupportedIvfIndexType::IvfRq
+        | SupportedIvfIndexType::IvfDiskannRq
+        | SupportedIvfIndexType::IvfDiskannMemRq => {
             let partition_window_size = *PARTITION_WINDOW_SIZE;
             let prefetch_window_count = *PARTITION_PREFETCH_WINDOW_COUNT;
             let mut shard_merge_reader = ShardMergeReader::new(

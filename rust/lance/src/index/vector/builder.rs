@@ -41,7 +41,7 @@ use lance_index::vector::flat::storage::{FLAT_COLUMN, FlatFloatStorage};
 use lance_index::vector::kmeans::KMeansParams;
 use lance_index::vector::pq::storage::transpose;
 use lance_index::vector::quantizer::{
-    QuantizationMetadata, QuantizationType, QuantizerBuildParams,
+    QuantizationMetadata, QuantizationType, Quantizer, QuantizerBuildParams,
 };
 use lance_index::vector::quantizer::{QuantizerMetadata, QuantizerStorage};
 use lance_index::vector::shared::{SupportedIvfIndexType, write_unified_ivf_and_index_metadata};
@@ -162,6 +162,54 @@ fn apply_centroid_splits(
 /// The filter is resolved on first use rather than up front: under stable row ids
 /// building it loads every covered fragment's row-id sequence, and the common optimize
 /// pass appends a delta without reading a single existing row.
+async fn attach_disk_sectors(
+    index_writer: &mut lance_file::writer::FileWriter,
+    index_batch: RecordBatch,
+    image: &lance_index::vector::diskann::DiskSectorImage,
+) -> Result<RecordBatch> {
+    use lance_index::vector::diskann::DISKANN_METADATA_KEY;
+    use lance_index::vector::diskann::layout::SECTOR_LEN;
+    use lance_index::vector::diskann::storage::assign_disk_buffers;
+
+    if image.bytes.is_empty() {
+        return Ok(index_batch);
+    }
+    let mut sector_buffer_base = None;
+    let mut num_sectors = 0u32;
+    for sector in image.bytes.chunks(SECTOR_LEN) {
+        let mut page = vec![0u8; SECTOR_LEN];
+        page[..sector.len()].copy_from_slice(sector);
+        let index = index_writer
+            .add_global_buffer(bytes::Bytes::from(page))
+            .await?;
+        if sector_buffer_base.is_none() {
+            sector_buffer_base = Some(index);
+        }
+        num_sectors += 1;
+    }
+    let sector_buffer_base = sector_buffer_base.ok_or_else(|| {
+        Error::internal("disk sector image was non-empty but wrote no sectors".to_string())
+    })?;
+    let current = index_batch
+        .schema_ref()
+        .metadata()
+        .get(DISKANN_METADATA_KEY)
+        .cloned()
+        .unwrap_or_default();
+    let patched = assign_disk_buffers(&current, sector_buffer_base, num_sectors)?;
+    Ok(index_batch.add_metadata(DISKANN_METADATA_KEY.to_string(), patched)?)
+}
+
+#[derive(Clone)]
+struct DiskRebuildSource {
+    dataset: Dataset,
+    column: String,
+    store: ObjectStore,
+    centroids: FixedSizeListArray,
+    distance_type: DistanceType,
+    quantizer: lance_index::vector::quantizer::Quantizer,
+}
+
 #[derive(Clone)]
 pub struct ExistingIndex {
     pub index: Arc<dyn VectorIndex>,
@@ -1123,6 +1171,21 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             );
         }
         let partition_adjustment = Arc::new(partition_adjustment);
+        let disk_rebuild = match (
+            self.dataset.clone(),
+            self.ivf.as_ref().and_then(|model| model.centroids.clone()),
+            self.quantizer.clone(),
+        ) {
+            (Some(dataset), Some(centroids), Some(quantizer)) => Some(DiskRebuildSource {
+                dataset,
+                column: self.column.clone(),
+                store: self.store.clone(),
+                centroids,
+                distance_type: self.distance_type,
+                quantizer: quantizer.into(),
+            }),
+            _ => None,
+        };
         let build_iter =
             assign_batches
                 .into_iter()
@@ -1137,6 +1200,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                     let column = column.clone();
                     let frag_reuse_index = frag_reuse_index.clone();
                     let partition_adjustment = partition_adjustment.clone();
+                    let disk_rebuild = disk_rebuild.clone();
                     async move {
                         let (is_affected, split_reader) = match partition_adjustment.as_ref() {
                             Some(PartitionAdjustment::Split {
@@ -1166,6 +1230,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                                 partition,
                                 &[],
                                 Some(split_reader.as_ref().unwrap().as_ref()),
+                                disk_rebuild.as_ref(),
                             )
                             .await?
                         } else {
@@ -1173,6 +1238,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                                 partition,
                                 indices.as_ref(),
                                 Some(reader.as_ref()),
+                                disk_rebuild.as_ref(),
                             )
                             .await?
                         };
@@ -1180,9 +1246,13 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                         // For unaffected partitions during a split, vectors from
                         // affected partitions may have been reassigned here.
                         if !is_affected && let Some(sr) = split_reader.as_ref() {
-                            let (extra, extra_loss) =
-                                Self::take_partition_batches(partition, &[], Some(sr.as_ref()))
-                                    .await?;
+                            let (extra, extra_loss) = Self::take_partition_batches(
+                                partition,
+                                &[],
+                                Some(sr.as_ref()),
+                                disk_rebuild.as_ref(),
+                            )
+                            .await?;
                             batches.extend(extra);
                             loss += extra_loss;
                         }
@@ -1489,14 +1559,24 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                 row_id_remapper,
             )?
             .build(storage_batches)?;
-            let sub_index = S::index_vectors(&flat, sub_index_params)?;
+            let embed_codes = S::stores_quantization_in_graph(&sub_index_params);
+            let mut sub_index = S::index_vectors(&flat, sub_index_params)?;
+            if embed_codes {
+                let records = storage.export_disk_records()?;
+                sub_index = sub_index.with_disk_records(records)?;
+            }
             return Ok((storage, sub_index));
         }
 
         let storage =
             StorageBuilder::new_with_remapper(column, distance_type, quantizer, row_id_remapper)?
                 .build(batches)?;
-        let sub_index = S::index_vectors(&storage, sub_index_params)?;
+        let embed_codes = S::stores_quantization_in_graph(&sub_index_params);
+        let mut sub_index = S::index_vectors(&storage, sub_index_params)?;
+        if embed_codes {
+            let records = storage.export_disk_records()?;
+            sub_index = sub_index.with_disk_records(records)?;
+        }
 
         Ok((storage, sub_index))
     }
@@ -1506,6 +1586,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
         part_id: usize,
         existing_indices: &[ExistingIndex],
         reader: Option<&dyn ShuffleReader>,
+        disk_rebuild: Option<&DiskRebuildSource>,
     ) -> Result<(Vec<RecordBatch>, f64)> {
         let mut batches = Vec::new();
         for source in existing_indices.iter() {
@@ -1525,6 +1606,60 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             // concurrently, so whichever one builds the filter would otherwise hold a
             // decoded partition per in-flight task while the rest wait on it.
             let old_data_filter = source.old_data_filter().await?;
+
+            if source.index.index_type() == IndexType::IvfDiskannRq {
+                let Some(rebuild) = disk_rebuild else {
+                    return Err(Error::invalid_input(
+                        "rebuilding an IVF_DISKANN_RQ index requires the source dataset"
+                            .to_string(),
+                    ));
+                };
+                let mut row_id_reader = source
+                    .index
+                    .partition_reader(part_id, false, &NoOpMetricsCollector)
+                    .await?;
+                let mut row_ids = Vec::new();
+                while let Some(batch) = row_id_reader.try_next().await? {
+                    row_ids.extend(
+                        batch[ROW_ID]
+                            .as_primitive::<UInt64Type>()
+                            .values()
+                            .iter()
+                            .copied(),
+                    );
+                }
+                if let Some(filter) = old_data_filter {
+                    let ids = UInt64Array::from(row_ids);
+                    let keep = filter.filter_row_ids(&ids);
+                    row_ids = ids
+                        .values()
+                        .iter()
+                        .zip(keep.values().iter())
+                        .filter_map(|(row_id, keep)| keep.then_some(*row_id))
+                        .collect();
+                }
+                let mut vector_batches =
+                    Self::take_vectors(&rebuild.dataset, &rebuild.column, &rebuild.store, &row_ids)
+                        .await?;
+                let Quantizer::Rabit(rq) = rebuild.quantizer.clone() else {
+                    return Err(Error::invalid_input(
+                        "rebuilding IVF_DISKANN_RQ requires a RabitQ quantizer".to_string(),
+                    ));
+                };
+                for batch in &mut vector_batches {
+                    *batch = lance_index::vector::ivf::transform_assigned_rq_partition(
+                        &rebuild.centroids,
+                        rebuild.distance_type,
+                        &rebuild.column,
+                        rq.clone(),
+                        part_id as u32,
+                        batch,
+                    )?;
+                }
+                vector_batches.retain(|batch| batch.num_rows() > 0);
+                batches.extend(vector_batches);
+                continue;
+            }
 
             let part_storage = existing_index.load_partition_storage(part_id, None).await?;
             let mut part_batches = part_storage.to_batches()?.collect::<Vec<_>>();
@@ -1633,7 +1768,11 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
         let index_path = self.index_dir.clone().join(INDEX_FILE_NAME);
 
         let writer_options = FileWriterOptions::default();
-        let mut storage_writer = if is_flat {
+        let codes_in_graph = self
+            .sub_index_params
+            .as_ref()
+            .is_some_and(S::stores_quantization_in_graph);
+        let mut storage_writer = if is_flat || codes_in_graph {
             None
         } else {
             let mut fields = vec![ROW_ID_FIELD.clone(), quantizer.field()];
@@ -1688,7 +1827,12 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                 };
                 total_loss += loss;
 
-                if storage.len() == 0 {
+                let disk_image = index.disk_sector_image();
+                if disk_image.is_some() {
+                    // Quantizer metadata stays on the auxiliary file. Row ids live
+                    // in the sectors, so this partition contributes no storage rows.
+                    storage_ivf.add_partition(0);
+                } else if storage.len() == 0 {
                     storage_ivf.add_partition(0);
                 } else {
                     for mut batch in storage.to_batches()? {
@@ -1743,8 +1887,20 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                     }
                 }
 
-                let index_batch = index.to_batch()?;
-                if index_batch.num_rows() == 0 {
+                let mut index_batch = index.to_batch()?;
+                if let Some(image) = index.disk_sector_image() {
+                    index_batch =
+                        attach_disk_sectors(&mut index_writer, index_batch, &image).await?;
+                    index_ivf.add_partition(0);
+                    partition_index_metadata.push(
+                        index_batch
+                            .schema()
+                            .metadata
+                            .get(S::metadata_key())
+                            .cloned()
+                            .unwrap_or_default(),
+                    );
+                } else if index_batch.num_rows() == 0 {
                     index_ivf.add_partition(0);
                     partition_index_metadata.push(String::new());
                 } else {
@@ -1775,6 +1931,17 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             None => {
                 // it's remapping, we don't need to change the loss
             }
+        }
+
+        if storage_writer.is_none() && codes_in_graph {
+            let row_id_schema = arrow_schema::Schema::new(vec![ROW_ID_FIELD.as_ref().clone()]);
+            let storage_schema: Schema = (&row_id_schema).try_into()?;
+            storage_writer = Some(file_versions::create_writer(
+                self.format_version,
+                self.store.create(&storage_path).await?,
+                storage_schema,
+                writer_options.clone(),
+            )?);
         }
 
         if storage_writer.is_none() {
@@ -1838,7 +2005,16 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             serde_json::to_string(&storage_partition_metadata)?,
         );
 
-        let index_type_str = index_type_string(S::name().try_into()?, Q::quantization_type());
+        let index_type_str =
+            if S::name() == "DISKANN" && Q::quantization_type() == QuantizationType::Rabit {
+                if codes_in_graph {
+                    "IVF_DISKANN_RQ".to_string()
+                } else {
+                    "IVF_DISKANN_MEM_RQ".to_string()
+                }
+            } else {
+                index_type_string(S::name().try_into()?, Q::quantization_type())
+            };
         if let Some(idx_type) = SupportedIvfIndexType::from_index_type_str(&index_type_str) {
             write_unified_ivf_and_index_metadata(
                 &mut index_writer,
@@ -3201,6 +3377,7 @@ mod tests {
             0,
             &[],
             Some(&reader),
+            None,
         )
         .await
         .unwrap();
