@@ -19,6 +19,7 @@ use lance_core::{Error, Result};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
+use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use tracing::instrument;
 
@@ -547,13 +548,43 @@ fn finish(params: DiskannBuildParams, graph: VamanaGraphBuilder, entry_point: No
     )
 }
 
+/// How a build pass links nodes.
+///
+/// [`VamanaLinking::Serial`] inserts one node at a time. [`VamanaLinking::Minibatch`]
+/// searches a chunk against a frozen graph, then publishes out-edges and reverse
+/// edges. Width 1 still uses the batch publisher so it can be compared with serial
+/// insertion.
+#[derive(Clone, Copy)]
+pub(crate) enum VamanaLinking {
+    Serial,
+    Minibatch { width: usize },
+}
+
 /// Build an in-memory Vamana graph over `storage`.
 ///
 /// Insert order is a seeded shuffle of `0..n`. Each node is connected by
 /// [`vamana_search`] from [`DiskannBuildParams::l_build`], RobustPrune to `r`,
 /// and reverse edges (capped by `max_backedges`). Extra `num_iterations`
 /// overwrite out-edges.
+///
+/// When more than one compute thread is available, each pass links nodes in
+/// minibatches of that width: the searches run together, and the graph is
+/// updated only after the chunk's out-edges are known.
 pub fn build_vamana(storage: &impl VectorStore, params: DiskannBuildParams) -> Result<Vamana> {
+    let width = get_num_compute_intensive_cpus().max(1);
+    let linking = if width == 1 {
+        VamanaLinking::Serial
+    } else {
+        VamanaLinking::Minibatch { width }
+    };
+    build_vamana_linking(storage, params, linking)
+}
+
+pub(crate) fn build_vamana_linking(
+    storage: &impl VectorStore,
+    params: DiskannBuildParams,
+    linking: VamanaLinking,
+) -> Result<Vamana> {
     params.validate()?;
     let kind = prune_kind(storage.distance_type())?;
     let n = storage.len();
@@ -582,27 +613,131 @@ pub fn build_vamana(storage: &impl VectorStore, params: DiskannBuildParams) -> R
     let mut rng = StdRng::seed_from_u64(VAMANA_BUILD_RNG_SEED);
     order.shuffle(&mut rng);
 
-    let mut prune_scratch = PruneScratch::new();
-    let mut search_scratch = SearchScratch::new();
-    let mut visited_gen = VisitedGenerator::new(n);
-
-    for _ in 0..params.num_iterations {
-        for &id in &order {
-            insert_node(
-                &mut graph,
-                storage,
-                id,
-                entry_point,
-                &params,
-                kind,
-                &mut prune_scratch,
-                &mut search_scratch,
-                &mut visited_gen,
-            )?;
+    match linking {
+        VamanaLinking::Serial => {
+            let mut prune_scratch = PruneScratch::new();
+            let mut search_scratch = SearchScratch::new();
+            let mut visited_gen = VisitedGenerator::new(n);
+            for _ in 0..params.num_iterations {
+                for &id in &order {
+                    insert_node(
+                        &mut graph,
+                        storage,
+                        id,
+                        entry_point,
+                        &params,
+                        kind,
+                        &mut prune_scratch,
+                        &mut search_scratch,
+                        &mut visited_gen,
+                    )?;
+                }
+            }
+        }
+        VamanaLinking::Minibatch { width } => {
+            let width = width.max(1);
+            for _ in 0..params.num_iterations {
+                for chunk in order.chunks(width) {
+                    link_chunk(&mut graph, storage, chunk, entry_point, &params, kind)?;
+                }
+            }
         }
     }
 
     pack_if_disk(finish(params.clone(), graph, entry_point), &params, storage)
+}
+
+/// Search and prune `chunk` without publishing edges, then write out-edges and
+/// reverse edges.
+///
+/// Searches share an immutable view of `graph`. Points in the chunk cannot see
+/// each other's new out-edges, so each prune pool also contains the other ids
+/// in the chunk. Reverse edges are applied after every out-edge in the chunk
+/// has been replaced, grouped by destination so threads do not write the same
+/// adjacency list.
+///
+/// The rayon join runs on rayon's pool. `build_vamana` is often called from
+/// `spawn_cpu`, whose worker only waits for that pool; it does not wait for
+/// another `spawn_cpu` task.
+fn link_chunk<S: VectorStore>(
+    graph: &mut VamanaGraphBuilder,
+    storage: &S,
+    chunk: &[NodeId],
+    entry_point: NodeId,
+    params: &DiskannBuildParams,
+    kind: PruneKind,
+) -> Result<()> {
+    if chunk.is_empty() {
+        return Ok(());
+    }
+    let proposals = propose_chunk(graph, storage, chunk, entry_point, params, kind)?;
+    let mut reverse_edges = Vec::new();
+    for (&src, nbrs) in chunk.iter().zip(&proposals) {
+        for &dest in nbrs.iter().take(params.max_backedges) {
+            reverse_edges.push((dest, src));
+        }
+        graph.set_neighbors(src, nbrs.clone());
+    }
+    reverse_edges.sort_unstable();
+    apply_grouped_backedges(
+        &mut graph.neighbors,
+        storage,
+        &reverse_edges,
+        params,
+        kind,
+        chunk.len(),
+    )
+}
+
+fn propose_chunk<S: VectorStore>(
+    graph: &VamanaGraphBuilder,
+    storage: &S,
+    chunk: &[NodeId],
+    entry_point: NodeId,
+    params: &DiskannBuildParams,
+    kind: PruneKind,
+) -> Result<Vec<Vec<NodeId>>> {
+    let intra_batch: &[NodeId] = if chunk.len() == 1 { &[] } else { chunk };
+    if chunk.len() == 1 {
+        let mut prune_scratch = PruneScratch::new();
+        let mut search_scratch = SearchScratch::new();
+        let mut visited_gen = VisitedGenerator::new(graph.len());
+        let nbrs = propose_neighbors(
+            graph,
+            storage,
+            chunk[0],
+            entry_point,
+            params,
+            kind,
+            intra_batch,
+            &mut prune_scratch,
+            &mut search_scratch,
+            &mut visited_gen,
+        )?;
+        return Ok(vec![nbrs]);
+    }
+    // Ordered collect: proposal i belongs to chunk[i] on every run.
+    let proposals: Vec<Result<Vec<NodeId>>> = chunk
+        .par_iter()
+        .map(|&id| {
+            let mut prune_scratch = PruneScratch::new();
+            let mut search_scratch = SearchScratch::new();
+            let mut visited_gen = VisitedGenerator::new(graph.len());
+            propose_neighbors(
+                graph,
+                storage,
+                id,
+                entry_point,
+                params,
+                kind,
+                intra_batch,
+                &mut prune_scratch,
+                &mut search_scratch,
+                &mut visited_gen,
+            )
+        })
+        .collect();
+    proposals.into_iter().collect()
 }
 
 fn pack_if_disk(
@@ -643,6 +778,35 @@ fn insert_node(
     search_scratch: &mut SearchScratch,
     visited_gen: &mut VisitedGenerator,
 ) -> Result<()> {
+    let nbrs = propose_neighbors(
+        graph,
+        storage,
+        id,
+        entry_point,
+        params,
+        kind,
+        &[],
+        prune_scratch,
+        search_scratch,
+        visited_gen,
+    )?;
+    graph.set_neighbors(id, nbrs.clone());
+    add_backedges(graph, storage, id, &nbrs, params, kind, prune_scratch)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn propose_neighbors<S: VectorStore>(
+    graph: &VamanaGraphBuilder,
+    storage: &S,
+    id: NodeId,
+    entry_point: NodeId,
+    params: &DiskannBuildParams,
+    kind: PruneKind,
+    intra_batch: &[NodeId],
+    prune_scratch: &mut PruneScratch,
+    search_scratch: &mut SearchScratch,
+    visited_gen: &mut VisitedGenerator,
+) -> Result<Vec<NodeId>> {
     let dist_calc = storage.dist_calculator_from_id(id);
     let mut visited = visited_gen.generate(graph.len());
     let mut cands = vamana_search(
@@ -660,9 +824,16 @@ fn insert_node(
     for &nbr in graph.neighbors(id) {
         cands.push(OrderedNode::new(nbr, dist_calc.distance(nbr).into()));
     }
+    // The rest of this chunk is not in the graph yet. Distance to those ids
+    // lets the prune connect points that are inserted together.
+    for &other in intra_batch {
+        if other != id {
+            cands.push(OrderedNode::new(other, dist_calc.distance(other).into()));
+        }
+    }
     drop(visited);
 
-    let nbrs = robust_prune(
+    robust_prune(
         storage,
         id,
         &mut cands,
@@ -671,9 +842,70 @@ fn insert_node(
         params.max_occlusion_size,
         kind,
         prune_scratch,
-    )?;
-    graph.set_neighbors(id, nbrs.clone());
-    add_backedges(graph, storage, id, &nbrs, params, kind, prune_scratch)
+    )
+}
+
+fn apply_grouped_backedges<S: VectorStore>(
+    neighbors: &mut [Vec<NodeId>],
+    storage: &S,
+    edges: &[(NodeId, NodeId)],
+    params: &DiskannBuildParams,
+    kind: PruneKind,
+    parallelism: usize,
+) -> Result<()> {
+    if edges.is_empty() || neighbors.is_empty() {
+        return Ok(());
+    }
+    let threads = parallelism.max(1).min(neighbors.len());
+    let width = neighbors.len().div_ceil(threads);
+    let results: Vec<Result<()>> = neighbors
+        .par_chunks_mut(width)
+        .enumerate()
+        .map(|(chunk_idx, slice)| {
+            apply_backedges_in_id_range(slice, chunk_idx * width, storage, edges, params, kind)
+        })
+        .collect();
+    for result in results {
+        result?;
+    }
+    Ok(())
+}
+
+fn apply_backedges_in_id_range<S: VectorStore>(
+    slice: &mut [Vec<NodeId>],
+    base: usize,
+    storage: &S,
+    edges: &[(NodeId, NodeId)],
+    params: &DiskannBuildParams,
+    kind: PruneKind,
+) -> Result<()> {
+    let end = base + slice.len();
+    let start = edges.partition_point(|(dest, _)| (*dest as usize) < base);
+    let stop = edges.partition_point(|(dest, _)| (*dest as usize) < end);
+    let mut scratch = PruneScratch::new();
+    let mut cursor = start;
+    while cursor < stop {
+        let dest = edges[cursor].0;
+        let local = dest as usize - base;
+        while cursor < stop && edges[cursor].0 == dest {
+            let src = edges[cursor].1;
+            cursor += 1;
+            let Some(new_nbrs) = apply_backedge(
+                dest,
+                &slice[local],
+                src,
+                storage,
+                params,
+                kind,
+                &mut scratch,
+            )?
+            else {
+                continue;
+            };
+            slice[local] = new_nbrs;
+        }
+    }
+    Ok(())
 }
 
 /// Mean of stored floats, then the nearest existing node.
@@ -1308,7 +1540,7 @@ mod tests {
     use lance_linalg::distance::DistanceType;
     use lance_testing::datagen::generate_random_array;
 
-    use super::{Vamana, build_vamana};
+    use super::{Vamana, VamanaLinking, build_vamana, build_vamana_linking};
     use crate::metrics::NoOpMetricsCollector;
     use crate::prefilter::NoFilter;
     use crate::vector::VECTOR_RESULT_SCHEMA;
@@ -1421,13 +1653,82 @@ mod tests {
         let b = build_vamana(&store, params).unwrap();
         assert_eq!(a.len(), b.len());
         assert_eq!(a.entry_point(), b.entry_point());
+        assert_eq!(neighbor_lists(&a), neighbor_lists(&b));
+    }
+
+    fn neighbor_lists(vamana: &Vamana) -> Vec<Vec<u32>> {
+        (0..vamana.len() as u32)
+            .map(|id| vamana.neighbors(id).to_vec())
+            .collect()
+    }
+
+    fn small_build_params() -> DiskannBuildParams {
+        DiskannBuildParams::default().with_l_build(16).with_r(8)
+    }
+
+    #[test]
+    fn minibatch_of_one_matches_serial_build() {
+        const N: usize = 48;
+        const DIM: usize = 8;
+        let (_fsl, store) = l2_store(N, DIM);
+        let params = small_build_params();
+        let serial = build_vamana_linking(&store, params.clone(), VamanaLinking::Serial).unwrap();
+        let batch =
+            build_vamana_linking(&store, params, VamanaLinking::Minibatch { width: 1 }).unwrap();
+        assert_eq!(serial.entry_point(), batch.entry_point());
+        assert_eq!(neighbor_lists(&serial), neighbor_lists(&batch));
+    }
+
+    #[test]
+    fn parallel_minibatch_build_is_deterministic() {
+        const N: usize = 48;
+        const DIM: usize = 8;
+        let (_fsl, store) = l2_store(N, DIM);
+        let params = small_build_params();
+        let linking = VamanaLinking::Minibatch { width: 4 };
+        let a = build_vamana_linking(&store, params.clone(), linking).unwrap();
+        let b = build_vamana_linking(&store, params, linking).unwrap();
+        assert_eq!(a.entry_point(), b.entry_point());
+        assert_eq!(neighbor_lists(&a), neighbor_lists(&b));
+        let max_degree = a.params().max_degree();
         for id in 0..N as u32 {
-            assert_eq!(
-                a.neighbors(id),
-                b.neighbors(id),
-                "neighbor list mismatch at node {id}"
+            assert!(
+                a.neighbors(id).len() <= max_degree,
+                "node {id} degree {} exceeds {max_degree}",
+                a.neighbors(id).len()
             );
         }
+    }
+
+    #[test]
+    fn parallel_minibatch_recall_stays_above_half() {
+        const N: usize = 128;
+        const DIM: usize = 16;
+        const NQ: usize = 10;
+        const K: usize = 10;
+        const L_SEARCH: usize = 32;
+        let (fsl, store) = l2_store(N, DIM);
+        let params = DiskannBuildParams::default().with_l_build(32).with_r(16);
+        let vamana =
+            build_vamana_linking(&store, params, VamanaLinking::Minibatch { width: 4 }).unwrap();
+
+        let mut recall_sum = 0.0f32;
+        for q in 0..NQ {
+            let query = fsl.value(q);
+            let truth: HashSet<u32> = brute_force_topk(&store, query.clone(), K)
+                .into_iter()
+                .collect();
+            let hits = search_ids(&vamana, &store, query, L_SEARCH, K)
+                .into_iter()
+                .filter(|id| truth.contains(id))
+                .count();
+            recall_sum += hits as f32 / K as f32;
+        }
+        let mean_recall = recall_sum / NQ as f32;
+        assert!(
+            mean_recall >= 0.5,
+            "parallel minibatch mean recall {mean_recall} below 0.5"
+        );
     }
 
     #[test]
@@ -1956,8 +2257,7 @@ mod tests {
             approx_mode: crate::vector::ApproxMode::Normal,
             beam_width: 4,
         };
-        let score: CodeScoreFn =
-            Arc::new(|code| f32::from_le_bytes(code[..4].try_into().unwrap()));
+        let score: CodeScoreFn = Arc::new(|code| f32::from_le_bytes(code[..4].try_into().unwrap()));
         let accept: Arc<dyn Fn(u64) -> bool + Send + Sync> = Arc::new(|_| true);
         let batch = vamana
             .search_from_source(&source, 10, &params, &score, &accept)
