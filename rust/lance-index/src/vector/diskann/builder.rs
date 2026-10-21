@@ -56,6 +56,9 @@ struct VamanaCore {
     node_cache: Mutex<disk::PageCache>,
 }
 
+/// Scores an inline RQ code from a disk sector node record.
+pub type CodeScoreFn = Arc<dyn Fn(&[u8]) -> f32 + Send + Sync>;
+
 /// In-memory Vamana graph built by [`build_vamana`].
 #[derive(Clone)]
 pub struct Vamana {
@@ -173,7 +176,9 @@ impl Vamana {
         self.cache_nodes(source, &image, &[image.entry_point])
             .await?;
         let entry = image.entry_point;
-        let (entry_dist, entry_row) = self.cached_score(&image, entry, code_len, score)?;
+        let (entry_dist, entry_row) = self
+            .cached_score(source, &image, entry, code_len, score)
+            .await?;
         visited[entry as usize] = true;
         candidates.push(Reverse(OrderedNode::new(entry, entry_dist)));
         if self.keep_row(entry, entry_row, accept_row) {
@@ -205,7 +210,7 @@ impl Vamana {
             let neighbors = {
                 let mut neighbors = Vec::new();
                 for id in &beam {
-                    for neighbor in self.neighbor_ids(&image, *id)? {
+                    for neighbor in self.neighbor_ids(source, &image, *id).await? {
                         if neighbor as usize >= visited.len() || visited[neighbor as usize] {
                             continue;
                         }
@@ -217,7 +222,9 @@ impl Vamana {
             };
             self.cache_nodes(source, &image, &neighbors).await?;
             for neighbor in neighbors {
-                let (dist, row_id) = self.cached_score(&image, neighbor, code_len, score)?;
+                let (dist, row_id) = self
+                    .cached_score(source, &image, neighbor, code_len, score)
+                    .await?;
                 let candidate = OrderedNode::new(neighbor, dist);
                 let furthest = results
                     .peek()
@@ -275,25 +282,45 @@ impl Vamana {
         Ok(())
     }
 
-    fn with_cached_node<R>(
+    async fn cached_page(
         &self,
+        source: &dyn disk::SectorSource,
         image: &disk::DiskSectorImage,
         id: NodeId,
-        use_node: impl FnOnce(crate::vector::diskann::layout::NodeRef<'_>) -> R,
-    ) -> Result<R> {
+    ) -> Result<(Arc<disk::Sector>, usize)> {
         let (sector_id, slot) =
             crate::vector::diskann::layout::sector_slot(id, image.nodes_per_sector as usize)?;
-        let mut cache = self
-            .inner
-            .node_cache
-            .lock()
-            .map_err(|_| Error::internal("DiskANN page cache lock was poisoned".to_string()))?;
-        let page = cache.get(sector_id).ok_or_else(|| {
-            Error::index(format!(
-                "disk page {sector_id} for node {id} was not cached after its sector was read"
-            ))
-        })?;
-        drop(cache);
+        {
+            let mut cache =
+                self.inner.node_cache.lock().map_err(|_| {
+                    Error::internal("DiskANN page cache lock was poisoned".to_string())
+                })?;
+            if let Some(page) = cache.get(sector_id) {
+                return Ok((page, slot));
+            }
+        }
+        // A page preloaded by `cache_nodes` can already have been evicted by
+        // the time it is read: partitions whose graph exceeds the page budget
+        // churn the LRU, and a later preload batch may evict an earlier one.
+        // Fall back to reading the sector again on demand.
+        let bytes = source.read_sector(sector_id).await?;
+        let page = {
+            let mut cache =
+                self.inner.node_cache.lock().map_err(|_| {
+                    Error::internal("DiskANN page cache lock was poisoned".to_string())
+                })?;
+            disk::insert_sector(&mut cache, sector_id, &bytes)?
+        };
+        Ok((page, slot))
+    }
+
+    async fn neighbor_ids(
+        &self,
+        source: &dyn disk::SectorSource,
+        image: &disk::DiskSectorImage,
+        id: NodeId,
+    ) -> Result<Vec<NodeId>> {
+        let (page, slot) = self.cached_page(source, image, id).await?;
         let node = disk::node_in_sector(
             page.bytes(),
             slot,
@@ -301,29 +328,32 @@ impl Vamana {
             image.max_degree as usize,
             image.code_len as usize,
         )?;
-        Ok(use_node(node))
+        Ok(node.neighbors().to_vec())
     }
 
-    fn neighbor_ids(&self, image: &disk::DiskSectorImage, id: NodeId) -> Result<Vec<NodeId>> {
-        self.with_cached_node(image, id, |node| node.neighbors().to_vec())
-    }
-
-    fn cached_score(
+    async fn cached_score(
         &self,
+        source: &dyn disk::SectorSource,
         image: &disk::DiskSectorImage,
         id: NodeId,
         code_len: usize,
-        score: &Arc<dyn Fn(&[u8]) -> f32 + Send + Sync>,
+        score: &CodeScoreFn,
     ) -> Result<(OrderedFloat, u64)> {
-        self.with_cached_node(image, id, |node| {
-            if node.code().len() != code_len {
-                return Err(Error::index(format!(
-                    "disk node {id} code len {} != {code_len}",
-                    node.code().len()
-                )));
-            }
-            Ok((score(node.code()).into(), node.row_id()))
-        })?
+        let (page, slot) = self.cached_page(source, image, id).await?;
+        let node = disk::node_in_sector(
+            page.bytes(),
+            slot,
+            image.node_len as usize,
+            image.max_degree as usize,
+            image.code_len as usize,
+        )?;
+        if node.code().len() != code_len {
+            return Err(Error::index(format!(
+                "disk node {id} code len {} != {code_len}",
+                node.code().len()
+            )));
+        }
+        Ok((score(node.code()).into(), node.row_id()))
     }
 
     /// Disk graph with sector placement and no Arrow adjacency loaded.
@@ -1831,5 +1861,124 @@ mod tests {
             .unwrap();
 
         assert_eq!(top1_id_and_dist(&with_scratch), top1_id_and_dist(&baseline));
+    }
+
+    // Regression test: on partitions whose sector count exceeds the page
+    // cache budget, a preload batch evicts pages it just inserted, and the
+    // old `with_cached_node` lookup failed with "was not cached after its
+    // sector was read". Node access must instead re-read the sector.
+    #[tokio::test]
+    async fn disk_search_survives_page_cache_eviction() {
+        use std::sync::Mutex;
+
+        use super::{CodeScoreFn, from_parts, with_packed, with_placement};
+        use crate::vector::diskann::disk::{DiskPlacement, MemorySectorSource};
+        use crate::vector::diskann::params::DiskannPageOrder;
+        use arrow_array::cast::AsArray;
+
+        let n = 1024;
+        let mut neighbors = Vec::with_capacity(n);
+        for id in 0..n {
+            let mut nbrs = Vec::new();
+            if id > 0 {
+                nbrs.push((id - 1) as super::super::NodeId);
+            }
+            if id + 1 < n {
+                nbrs.push((id + 1) as super::super::NodeId);
+            }
+            neighbors.push(nbrs);
+        }
+        let row_ids: Vec<u64> = (0..n as u64).map(|id| 1000 + id).collect();
+        // Distance = node id, so the top-k closest nodes to the entry are 0..k.
+        let codes: Vec<Vec<u8>> = (0..n)
+            .map(|id| (id as f32).to_le_bytes().to_vec())
+            .collect();
+        let image = crate::vector::diskann::disk::pack_disk_graph(
+            &neighbors,
+            0,
+            &codes,
+            &row_ids,
+            2,
+            DiskannPageOrder::Identity,
+        )
+        .unwrap();
+        assert!(
+            image.bytes.len() / disk_sector_len() > 2,
+            "fixture should span more pages than the tiny cache below holds"
+        );
+
+        let vamana = from_parts(
+            DiskannBuildParams::default(),
+            super::VamanaGraph::Built(super::VamanaGraphBuilder::with_capacity(0)),
+            image.entry_point,
+            Default::default(),
+        );
+        let vamana = with_packed(
+            vamana,
+            crate::vector::diskann::disk::DiskSectorImage {
+                bytes: Vec::new(),
+                row_ids: image.row_ids.clone(),
+                new_to_old: Vec::new(),
+                entry_point: image.entry_point,
+                node_len: image.node_len,
+                nodes_per_sector: image.nodes_per_sector,
+                max_degree: image.max_degree,
+                code_len: image.code_len,
+                num_nodes: image.num_nodes,
+            },
+        );
+        let mut vamana = with_placement(
+            vamana,
+            DiskPlacement {
+                sector_buffer_base: 0,
+                num_sectors: (image.bytes.len() / disk_sector_len()) as u32,
+                entry_point: image.entry_point,
+                node_len: image.node_len,
+                nodes_per_sector: image.nodes_per_sector,
+                max_degree: image.max_degree,
+                code_len: image.code_len,
+                num_nodes: image.num_nodes,
+            },
+        );
+        {
+            let core = Arc::get_mut(&mut vamana.inner).expect("sole owner after construction");
+            core.node_cache = Mutex::new(
+                crate::vector::diskann::disk::PageCache::with_page_capacity(2),
+            );
+        }
+
+        let source = MemorySectorSource::new(image.bytes.clone());
+        let params = DiskannQueryParams {
+            l_search: 64,
+            lower_bound: None,
+            upper_bound: None,
+            dist_q_c: 0.0,
+            approx_mode: crate::vector::ApproxMode::Normal,
+            beam_width: 4,
+        };
+        let score: CodeScoreFn =
+            Arc::new(|code| f32::from_le_bytes(code[..4].try_into().unwrap()));
+        let accept: Arc<dyn Fn(u64) -> bool + Send + Sync> = Arc::new(|_| true);
+        let batch = vamana
+            .search_from_source(&source, 10, &params, &score, &accept)
+            .await
+            .unwrap();
+        assert_eq!(batch.num_rows(), 10);
+        let distances = batch
+            .column_by_name("_distance")
+            .and_then(|col| col.as_primitive_opt::<arrow_array::types::Float32Type>())
+            .expect("_distance column");
+        let sorted: Vec<f32> = distances.values().iter().copied().collect();
+        assert_eq!(sorted.len(), 10);
+        for (i, dist) in sorted.iter().enumerate() {
+            assert!(
+                (dist - i as f32).abs() < 1e-6,
+                "dist[{i}]={dist}, expected {i}"
+            );
+        }
+    }
+
+    fn disk_sector_len() -> usize {
+        crate::vector::diskann::layout::SECTOR_LEN
     }
 }
