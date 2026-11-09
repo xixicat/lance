@@ -57,6 +57,12 @@ pub(crate) mod structural;
 /// Pages larger than this will be split into multiple chunks during read
 pub const DEFAULT_READ_CHUNK_SIZE: u64 = 8 * 1024 * 1024;
 
+/// Largest gap between two global buffers that one batched read may bridge.
+const MAX_GLOBAL_BUFFER_COALESCE_GAP: u64 = 32 * 1024;
+
+/// Largest span a single batched global-buffer read may cover.
+const MAX_GLOBAL_BUFFER_COALESCE_SPAN: u64 = 256 * 1024;
+
 // For now, we don't use global buffers for anything other than schema.  If we
 // use these later we should make them lazily loaded and then cached once loaded.
 //
@@ -686,6 +692,14 @@ impl FileReader {
 
     pub async fn read_global_buffer(&self, index: u32) -> Result<Bytes> {
         self.core.read_global_buffer(index).await
+    }
+
+    /// Reads several global buffers with one scheduler submission.
+    ///
+    /// `indices` must be sorted ascending and unique. The scheduler coalesces
+    /// ranges that lie close together into fewer, larger reads.
+    pub async fn read_global_buffers(&self, indices: &[u32]) -> Result<Vec<Bytes>> {
+        self.core.read_global_buffers(indices).await
     }
 
     async fn read_tail(scheduler: &FileScheduler) -> Result<(Bytes, u64)> {
@@ -1748,6 +1762,109 @@ impl DecodeEngine {
                 index
             ))
         })
+    }
+
+    /// Read several global buffers with one scheduler submission.
+    ///
+    /// `indices` must be sorted ascending and unique. Ranges that lie close
+    /// together are coalesced by the scheduler into fewer, larger reads, so a
+    /// batch of adjacent 4KiB buffers costs one IOP instead of one per buffer.
+    /// Coalescing is capped by [`MAX_GLOBAL_BUFFER_COALESCE_GAP`] per gap, so a
+    /// batch of scattered buffers cannot turn into one read of the whole file.
+    pub(crate) async fn read_global_buffers(&self, indices: &[u32]) -> Result<Vec<Bytes>> {
+        let file_buffers = self.metadata_provider.file_buffers();
+        let file_len = self.metadata_provider.file_size();
+
+        let mut results: Vec<Option<Bytes>> = Vec::with_capacity(indices.len());
+        // (result slot, range) pairs for buffers that need a scheduler read.
+        let mut pending: Vec<(usize, Range<u64>)> = Vec::new();
+        let mut all_retained = true;
+        for (slot, &index) in indices.iter().enumerate() {
+            if let Some(bytes) = self.metadata_provider.retained_global_buffers().get(&index) {
+                results.push(Some(bytes.clone()));
+                continue;
+            }
+            all_retained = false;
+            let buffer_desc = file_buffers.get(index as usize).ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "request for global buffer at index {} but there were only {} global buffers in the file",
+                    index,
+                    file_buffers.len()
+                ))
+            })?;
+            results.push(None);
+            pending.push((slot, buffer_desc.checked_range(index as usize, file_len)?));
+        }
+        if all_retained {
+            return Ok(results
+                .into_iter()
+                .map(|bytes| bytes.expect("retained fast path set every slot"))
+                .collect());
+        }
+
+        if !pending.is_empty() {
+            // The scheduler requires ranges sorted by start offset.
+            pending.sort_by_key(|(_, range)| range.start);
+            // Split into groups so that coalescing stays local. The scheduler
+            // merges ranges within its block size, and a long chain of scattered
+            // ranges would otherwise merge into one read covering everything
+            // between the first and last buffer.
+            let mut groups: Vec<Vec<(usize, Range<u64>)>> = Vec::new();
+            let mut group_start = 0u64;
+            let mut group_end = 0u64;
+            for item in pending {
+                let fits = match groups.last() {
+                    Some(_) => {
+                        item.1.start <= group_end.saturating_add(MAX_GLOBAL_BUFFER_COALESCE_GAP)
+                            && item.1.end - group_start <= MAX_GLOBAL_BUFFER_COALESCE_SPAN
+                    }
+                    None => false,
+                };
+                if fits {
+                    group_end = group_end.max(item.1.end);
+                    groups
+                        .last_mut()
+                        .expect("group exists when fits is true")
+                        .push(item);
+                } else {
+                    group_start = item.1.start;
+                    group_end = item.1.end;
+                    groups.push(vec![item]);
+                }
+            }
+
+            let requests = groups.iter().map(|group| {
+                self.scheduler.submit_request(
+                    group.iter().map(|(_, range)| range.clone()).collect(),
+                    0,
+                )
+            });
+            let group_bytes = futures::future::try_join_all(requests).await?;
+            for (group, bytes_vec) in groups.iter().zip(group_bytes) {
+                if bytes_vec.len() != group.len() {
+                    return Err(Error::internal(format!(
+                        "global buffer read for {} buffers returned {} byte buffers",
+                        group.len(),
+                        bytes_vec.len()
+                    )));
+                }
+                for ((slot, _), bytes) in group.iter().zip(bytes_vec) {
+                    results[*slot] = Some(bytes);
+                }
+            }
+        }
+
+        results
+            .into_iter()
+            .zip(indices.iter())
+            .map(|(bytes, &index)| {
+                bytes.ok_or_else(|| {
+                    Error::internal(format!(
+                        "global buffer read for index {index} returned no bytes"
+                    ))
+                })
+            })
+            .collect()
     }
 
     async fn read_range(
@@ -4243,6 +4360,10 @@ mod tests {
     }
 
     async fn write_file_with_global_buffer(fs: &FsFixture, buffer: Bytes) {
+        write_file_with_global_buffers(fs, &[buffer]).await;
+    }
+
+    async fn write_file_with_global_buffers(fs: &FsFixture, buffers: &[Bytes]) {
         let lance_schema =
             lance_core::datatypes::Schema::try_from(&ArrowSchema::new(vec![Field::new(
                 "foo",
@@ -4258,8 +4379,10 @@ mod tests {
         )
         .unwrap();
 
-        let buf_index = file_writer.add_global_buffer(buffer).await.unwrap();
-        assert_eq!(buf_index, 1);
+        for (added, buffer) in buffers.iter().enumerate() {
+            let buf_index = file_writer.add_global_buffer(buffer.clone()).await.unwrap();
+            assert_eq!(buf_index, 1 + added as u32);
+        }
 
         file_writer.finish().await.unwrap();
     }
@@ -4432,6 +4555,48 @@ mod tests {
         assert!(
             metadata.retained_global_buffers.is_empty(),
             "a file with no user global buffers must retain nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_read_global_buffers_matches_single_reads() {
+        let fs = FsFixture::default();
+        // Four sector-sized buffers, like a DiskANN sector image.
+        let buffers: Vec<Bytes> = (1u8..=4)
+            .map(|i| Bytes::from(vec![i; 4096]))
+            .collect();
+        write_file_with_global_buffers(&fs, &buffers).await;
+
+        let file_scheduler = fs
+            .scheduler
+            .open_file(&fs.tmp_path, &CachedFileSize::unknown())
+            .await
+            .unwrap();
+        let file_reader = FileReader::try_open(
+            file_scheduler,
+            None,
+            Arc::<DecoderPlugins>::default(),
+            &test_cache(),
+            FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+
+        // Indices 1..=4 are the user buffers. A batched read must return the
+        // same bytes, in the requested order, as one-at-a-time reads.
+        let indices = [1u32, 2, 3, 4];
+        let batched = file_reader.read_global_buffers(&indices).await.unwrap();
+        assert_eq!(batched.len(), indices.len());
+        for (i, bytes) in batched.iter().enumerate() {
+            let single = file_reader.read_global_buffer(indices[i]).await.unwrap();
+            assert_eq!(bytes, &single, "buffer {i} differs between batch and single read");
+            assert_eq!(bytes, &buffers[i]);
+        }
+
+        let err = file_reader.read_global_buffers(&[1, 5]).await.unwrap_err();
+        assert!(
+            matches!(err, lance_core::Error::InvalidInput { .. }),
+            "expected InvalidInput for out-of-range index, got: {err:?}"
         );
     }
 

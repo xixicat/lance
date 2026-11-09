@@ -22,6 +22,7 @@ use arrow_arith::numeric::sub;
 use arrow_array::{ArrayRef, Float32Array, RecordBatch, UInt32Array, UInt64Array};
 use arrow_schema::DataType;
 use async_trait::async_trait;
+use bytes::Bytes;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -1514,13 +1515,14 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         let mut row_ids = Vec::with_capacity(placement.num_nodes as usize);
         for sector_id in 0..placement.num_sectors {
             let bytes = source.read_sector(sector_id).await?;
+            let page = lance_index::vector::diskann::disk::Sector::from_bytes(bytes)?;
             for slot in 0..nodes_per_sector {
                 let node_id = sector_id as usize * nodes_per_sector + slot;
                 if node_id >= placement.num_nodes as usize {
                     break;
                 }
                 let node = lance_index::vector::diskann::disk::node_in_sector(
-                    &bytes,
+                    page.bytes(),
                     slot,
                     placement.node_len as usize,
                     placement.max_degree as usize,
@@ -1771,11 +1773,30 @@ struct GlobalBufferSectorSource<'a> {
 
 #[async_trait]
 impl lance_index::vector::diskann::disk::SectorSource for GlobalBufferSectorSource<'_> {
-    async fn read_sector(&self, sector_id: u32) -> lance_core::Result<Vec<u8>> {
+    async fn read_sector(&self, sector_id: u32) -> lance_core::Result<Bytes> {
         let bytes = self
             .reader
             .read_global_buffer(self.base.saturating_add(sector_id))
             .await?;
+        Self::check_len(&bytes, sector_id)?;
+        Ok(bytes)
+    }
+
+    async fn read_sectors(&self, sector_ids: &[u32]) -> lance_core::Result<Vec<Bytes>> {
+        let indices: Vec<u32> = sector_ids
+            .iter()
+            .map(|&sector_id| self.base.saturating_add(sector_id))
+            .collect();
+        let results = self.reader.read_global_buffers(&indices).await?;
+        for (sector_id, bytes) in sector_ids.iter().zip(results.iter()) {
+            Self::check_len(bytes, *sector_id)?;
+        }
+        Ok(results)
+    }
+}
+
+impl GlobalBufferSectorSource<'_> {
+    fn check_len(bytes: &Bytes, sector_id: u32) -> lance_core::Result<()> {
         let expected = lance_index::vector::diskann::layout::SECTOR_LEN;
         if bytes.len() != expected {
             return Err(lance_core::Error::index(format!(
@@ -1783,7 +1804,7 @@ impl lance_index::vector::diskann::disk::SectorSource for GlobalBufferSectorSour
                 bytes.len()
             )));
         }
-        Ok(bytes.to_vec())
+        Ok(())
     }
 }
 

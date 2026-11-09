@@ -11,6 +11,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use futures::FutureExt;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
@@ -44,7 +45,7 @@ pub struct DiskPlacement {
 /// so a float graph can score build-order rows. It is not written to the file.
 #[derive(Debug, Clone)]
 pub struct DiskSectorImage {
-    pub bytes: Vec<u8>,
+    pub bytes: Bytes,
     pub row_ids: Vec<u64>,
     pub new_to_old: Vec<NodeId>,
     pub entry_point: NodeId,
@@ -61,41 +62,44 @@ impl DeepSizeOf for DiskSectorImage {
     }
 }
 
-impl DiskSectorImage {
-    pub fn sector(&self, sector_id: u32) -> Result<Vec<u8>> {
-        let start = sector_id as usize * SECTOR_LEN;
-        let end = start + SECTOR_LEN;
-        if end > self.bytes.len() {
-            return Err(Error::invalid_input(format!(
-                "sector {sector_id} is outside an image of {} bytes",
-                self.bytes.len()
-            )));
-        }
-        Ok(self.bytes[start..end].to_vec())
-    }
-}
-
-/// Read one 4KB sector. Implementations must not assume the caller wants any
-/// other sector.
+/// Reads sector bytes for packed disk graphs.
+///
+/// The returned [`Bytes`] may be a zero-copy view into an I/O buffer, so
+/// implementations must keep the backing memory alive as long as the `Bytes`
+/// they hand out.
 #[async_trait]
 pub trait SectorSource: Send + Sync {
-    async fn read_sector(&self, sector_id: u32) -> Result<Vec<u8>>;
+    /// Read exactly one 4KB sector.
+    async fn read_sector(&self, sector_id: u32) -> Result<Bytes>;
+
+    /// Read several sectors with one request.
+    ///
+    /// `sector_ids` must be sorted ascending and unique. Implementations
+    /// SHOULD coalesce adjacent sectors into fewer, larger reads; the default
+    /// issues all reads concurrently and returns one [`Bytes`] per id, in the
+    /// same order.
+    async fn read_sectors(&self, sector_ids: &[u32]) -> Result<Vec<Bytes>> {
+        let futures: Vec<_> = sector_ids.iter().map(|&id| self.read_sector(id)).collect();
+        futures::future::try_join_all(futures).await
+    }
 }
 
 /// Sector bytes already resident in memory.
 pub struct MemorySectorSource {
-    bytes: Vec<u8>,
+    bytes: Bytes,
 }
 
 impl MemorySectorSource {
-    pub fn new(bytes: Vec<u8>) -> Self {
-        Self { bytes }
+    pub fn new(bytes: impl Into<Bytes>) -> Self {
+        Self {
+            bytes: bytes.into(),
+        }
     }
 }
 
 #[async_trait]
 impl SectorSource for MemorySectorSource {
-    async fn read_sector(&self, sector_id: u32) -> Result<Vec<u8>> {
+    async fn read_sector(&self, sector_id: u32) -> Result<Bytes> {
         let start = sector_id as usize * SECTOR_LEN;
         let end = start + SECTOR_LEN;
         if end > self.bytes.len() {
@@ -104,12 +108,12 @@ impl SectorSource for MemorySectorSource {
                 self.bytes.len()
             )));
         }
-        Ok(self.bytes[start..end].to_vec())
+        Ok(self.bytes.slice(start..end))
     }
 }
 
-/// Counts `read_sector` calls. The cache sits in front of this, so a hit does
-/// not increment the counter.
+/// Counts sector reads. The cache sits in front of this, so a hit does not
+/// increment the counter.
 pub struct CountingSectorSource<S> {
     inner: S,
     pub reads: std::sync::atomic::AtomicU32,
@@ -130,35 +134,70 @@ impl<S> CountingSectorSource<S> {
 
 #[async_trait]
 impl<S: SectorSource> SectorSource for CountingSectorSource<S> {
-    async fn read_sector(&self, sector_id: u32) -> Result<Vec<u8>> {
+    async fn read_sector(&self, sector_id: u32) -> Result<Bytes> {
         self.reads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.inner.read_sector(sector_id).await
     }
+
+    async fn read_sectors(&self, sector_ids: &[u32]) -> Result<Vec<Bytes>> {
+        self.reads
+            .fetch_add(sector_ids.len() as u32, std::sync::atomic::Ordering::Relaxed);
+        self.inner.read_sectors(sector_ids).await
+    }
 }
 
-/// One 4KB sector, aligned so node records can be read in place.
-#[repr(align(8))]
+/// One 4KB sector whose bytes can be read in place.
+///
+/// Node records hold `u32` neighbor slots that are cast in place, so the page
+/// must be at least 4-byte aligned. When the source bytes are already aligned
+/// they are kept as a zero-copy [`Bytes`] view; otherwise they are copied once
+/// into an aligned page.
 #[derive(Clone)]
-pub struct Sector([u8; SECTOR_LEN]);
+pub struct Sector {
+    repr: SectorRepr,
+}
+
+#[derive(Clone)]
+enum SectorRepr {
+    /// Source-owned bytes; alignment was checked at construction.
+    View(Bytes),
+    /// Owned copy for the rare unaligned source buffer.
+    Owned(Box<AlignedSector>),
+}
+
+#[derive(Clone)]
+#[repr(align(8))]
+struct AlignedSector([u8; SECTOR_LEN]);
 
 impl Sector {
-    /// Copy `bytes` into an aligned page. `bytes` must be exactly [`SECTOR_LEN`].
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+    /// Wrap `bytes` (exactly [`SECTOR_LEN`]) without copying when the pointer
+    /// is 8-byte aligned.
+    pub fn from_bytes(bytes: Bytes) -> Result<Self> {
         if bytes.len() != SECTOR_LEN {
             return Err(Error::index(format!(
                 "sector len {} != {SECTOR_LEN}",
                 bytes.len()
             )));
         }
-        let mut page = Self([0; SECTOR_LEN]);
-        page.0.copy_from_slice(bytes);
-        Ok(page)
+        if (bytes.as_ptr() as usize).is_multiple_of(8) {
+            return Ok(Self {
+                repr: SectorRepr::View(bytes),
+            });
+        }
+        let mut page = Box::new(AlignedSector([0; SECTOR_LEN]));
+        page.0.copy_from_slice(&bytes);
+        Ok(Self {
+            repr: SectorRepr::Owned(page),
+        })
     }
 
     /// Borrow the raw page.
     pub fn bytes(&self) -> &[u8] {
-        &self.0
+        match &self.repr {
+            SectorRepr::View(bytes) => bytes,
+            SectorRepr::Owned(page) => &page.0,
+        }
     }
 }
 
@@ -228,6 +267,11 @@ impl PageCache {
     /// Number of resident pages.
     pub fn len(&self) -> usize {
         self.map.len()
+    }
+
+    /// Whether the cache holds no pages.
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
     }
 
     fn touch(&mut self, page_id: u32) {
@@ -312,7 +356,7 @@ pub fn pack_disk_graph(
     }
     let bytes = pack_sectors(&encoded, per_sector);
     Ok(DiskSectorImage {
-        bytes,
+        bytes: bytes.into(),
         row_ids,
         new_to_old: fill.new_to_old,
         entry_point: fill.entry_point,
@@ -463,25 +507,8 @@ pub fn disk_search_memory(
     .expect("memory sector reads are ready")
 }
 
-/// Sector ids that still need a read before `ids` can be expanded.
-pub fn sectors_missing(
-    cache: &PageCache,
-    image: &DiskSectorImage,
-    ids: &[NodeId],
-) -> Result<Vec<u32>> {
-    let mut sectors = Vec::new();
-    for id in ids {
-        let (sector_id, _) = layout::sector_slot(*id, image.nodes_per_sector as usize)?;
-        if cache.contains(sector_id) || sectors.contains(&sector_id) {
-            continue;
-        }
-        sectors.push(sector_id);
-    }
-    Ok(sectors)
-}
-
 /// Store one sector. An existing page for `sector_id` is kept.
-pub fn insert_sector(cache: &mut PageCache, sector_id: u32, bytes: &[u8]) -> Result<Arc<Sector>> {
+pub fn insert_sector(cache: &mut PageCache, sector_id: u32, bytes: Bytes) -> Result<Arc<Sector>> {
     let page = Arc::new(Sector::from_bytes(bytes)?);
     Ok(cache.insert(sector_id, page))
 }
@@ -497,7 +524,7 @@ async fn load_page(
         return Ok(page);
     }
     let bytes = source.read_sector(sector_id).await?;
-    insert_sector(cache, sector_id, &bytes)
+    insert_sector(cache, sector_id, bytes)
 }
 
 fn expand_neighbors(

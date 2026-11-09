@@ -173,8 +173,8 @@ fn bfs_order(neighbors: &[Vec<NodeId>], entry: NodeId) -> Vec<NodeId> {
             queue.push_back(nbr);
         }
     }
-    for id in 0..n {
-        if !seen[id] {
+    for (id, &is_seen) in seen.iter().enumerate() {
+        if !is_seen {
             order.push(id as NodeId);
         }
     }
@@ -254,7 +254,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn identity_order_keeps_ids() {
         let fill = identity_order(4, 2).unwrap();
         assert_eq!(fill.new_to_old, vec![0, 1, 2, 3]);
@@ -262,6 +261,7 @@ mod tests {
         assert_eq!(fill.entry_point, 2);
     }
 
+    #[test]
     fn page_fill_visits_each_node_once_and_remaps_entry() {
         let neighbors = vec![vec![1], vec![0, 2], vec![1]];
         let fill = page_fill(&neighbors, 1, 2).unwrap();

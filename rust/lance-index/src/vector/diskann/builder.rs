@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use arrow::array::AsArray;
 use arrow_array::{ArrayRef, Float32Array, RecordBatch, UInt64Array, types::Float32Type};
+use bytes::Bytes;
 use crossbeam_queue::ArrayQueue;
 use itertools::Itertools;
 use lance_core::deepsize::DeepSizeOf;
@@ -53,12 +54,22 @@ struct VamanaCore {
     packed: Option<Arc<DiskSectorImage>>,
     /// Present after load, when sectors live in index-file global buffers.
     placement: Option<DiskPlacement>,
-    /// Hot nodes decoded from sectors. Shared across searches of this graph.
+    /// Evictable page cache for this graph, shared across its searches.
     node_cache: Mutex<disk::PageCache>,
 }
 
 /// Scores an inline RQ code from a disk sector node record.
 pub type CodeScoreFn = Arc<dyn Fn(&[u8]) -> f32 + Send + Sync>;
+
+/// One node whose sector bytes are owned by the caller, not by the page cache.
+///
+/// A later insert can evict the page from `node_cache`; the `Arc` here keeps
+/// the bytes alive so scoring does not read the sector again.
+struct HeldNode {
+    id: NodeId,
+    page: Arc<disk::Sector>,
+    slot: usize,
+}
 
 /// In-memory Vamana graph built by [`build_vamana`].
 #[derive(Clone)]
@@ -127,7 +138,7 @@ impl Vamana {
         source: &dyn disk::SectorSource,
         k: usize,
         params: &DiskannQueryParams,
-        score: &Arc<dyn Fn(&[u8]) -> f32 + Send + Sync>,
+        score: &CodeScoreFn,
         accept_row: &Arc<dyn Fn(u64) -> bool + Send + Sync>,
     ) -> Result<RecordBatch> {
         let placement = self.disk_placement().ok_or_else(|| {
@@ -146,7 +157,7 @@ impl Vamana {
             ));
         }
         let image = DiskSectorImage {
-            bytes: Vec::new(),
+            bytes: Bytes::new(),
             row_ids: Vec::new(),
             new_to_old: Vec::new(),
             entry_point: placement.entry_point,
@@ -156,98 +167,8 @@ impl Vamana {
             code_len: placement.code_len,
             num_nodes: placement.num_nodes,
         };
-        let beam_width = params.beam_width.max(1);
-        let l_search = params.l_search;
-        let code_len = placement.code_len as usize;
-        let mut candidates: BinaryHeap<Reverse<OrderedNode>> = BinaryHeap::new();
-        let mut results: BinaryHeap<OrderedNode<u64>> = BinaryHeap::new();
-        let mut visited = vec![false; image.num_nodes as usize];
-        let (entry_page, _) = crate::vector::diskann::layout::sector_slot(
-            image.entry_point,
-            image.nodes_per_sector as usize,
-        )?;
-        {
-            let mut cache =
-                self.inner.node_cache.lock().map_err(|_| {
-                    Error::internal("DiskANN page cache lock was poisoned".to_string())
-                })?;
-            cache.pin(entry_page);
-        }
-
-        self.cache_nodes(source, &image, &[image.entry_point])
-            .await?;
-        let entry = image.entry_point;
-        let (entry_dist, entry_row) = self
-            .cached_score(source, &image, entry, code_len, score)
-            .await?;
-        visited[entry as usize] = true;
-        candidates.push(Reverse(OrderedNode::new(entry, entry_dist)));
-        if self.keep_row(entry, entry_row, accept_row) {
-            results.push(OrderedNode::new(entry_row, entry_dist));
-        }
-
-        while candidates.peek().is_some() {
-            let mut beam = Vec::new();
-            while beam.len() < beam_width {
-                let Some(Reverse(current)) = candidates.pop() else {
-                    break;
-                };
-                let furthest = results
-                    .peek()
-                    .map(|node| node.dist)
-                    .unwrap_or(OrderedFloat(f32::INFINITY));
-                if current.dist > furthest && results.len() == l_search {
-                    if beam.is_empty() {
-                        candidates.clear();
-                    }
-                    break;
-                }
-                beam.push(current.id);
-            }
-            if beam.is_empty() {
-                break;
-            }
-            self.cache_nodes(source, &image, &beam).await?;
-            let neighbors = {
-                let mut neighbors = Vec::new();
-                for id in &beam {
-                    for neighbor in self.neighbor_ids(source, &image, *id).await? {
-                        if neighbor as usize >= visited.len() || visited[neighbor as usize] {
-                            continue;
-                        }
-                        visited[neighbor as usize] = true;
-                        neighbors.push(neighbor);
-                    }
-                }
-                neighbors
-            };
-            self.cache_nodes(source, &image, &neighbors).await?;
-            for neighbor in neighbors {
-                let (dist, row_id) = self
-                    .cached_score(source, &image, neighbor, code_len, score)
-                    .await?;
-                let candidate = OrderedNode::new(neighbor, dist);
-                let furthest = results
-                    .peek()
-                    .map(|node| node.dist)
-                    .unwrap_or(OrderedFloat(f32::INFINITY));
-                if dist <= furthest || results.len() < l_search {
-                    if self.keep_row(neighbor, row_id, accept_row) {
-                        let hit = OrderedNode::new(row_id, dist);
-                        if results.len() < l_search {
-                            results.push(hit);
-                        } else if hit.dist < furthest {
-                            results.pop();
-                            results.push(hit);
-                        }
-                    }
-                    candidates.push(Reverse(candidate));
-                }
-            }
-        }
-        let mut hits: Vec<OrderedNode<u64>> = results.drain().collect();
-        hits.sort_unstable();
-        disk_hits_to_batch(hits, k, params)
+        self.search_paged(source, &image, k, params, score, accept_row)
+            .await
     }
 
     fn keep_row(
@@ -259,102 +180,228 @@ impl Vamana {
         !self.inner.deleted.contains(node_id) && accept_row(row_id)
     }
 
-    async fn cache_nodes(
+    async fn search_paged(
         &self,
         source: &dyn disk::SectorSource,
         image: &DiskSectorImage,
-        ids: &[NodeId],
-    ) -> Result<()> {
-        let missing = {
-            let cache =
-                self.inner.node_cache.lock().map_err(|_| {
-                    Error::internal("DiskANN node cache lock was poisoned".to_string())
-                })?;
-            disk::sectors_missing(&cache, image, ids)?
-        };
-        for sector_id in missing {
-            let bytes = source.read_sector(sector_id).await?;
-            let mut cache =
-                self.inner.node_cache.lock().map_err(|_| {
-                    Error::internal("DiskANN page cache lock was poisoned".to_string())
-                })?;
-            disk::insert_sector(&mut cache, sector_id, &bytes)?;
-        }
-        Ok(())
-    }
-
-    async fn cached_page(
-        &self,
-        source: &dyn disk::SectorSource,
-        image: &disk::DiskSectorImage,
-        id: NodeId,
-    ) -> Result<(Arc<disk::Sector>, usize)> {
-        let (sector_id, slot) =
-            crate::vector::diskann::layout::sector_slot(id, image.nodes_per_sector as usize)?;
+        k: usize,
+        params: &DiskannQueryParams,
+        score: &CodeScoreFn,
+        accept_row: &Arc<dyn Fn(u64) -> bool + Send + Sync>,
+    ) -> Result<RecordBatch> {
+        let code_len = image.code_len as usize;
+        let mut candidates: BinaryHeap<Reverse<OrderedNode>> = BinaryHeap::new();
+        let mut results: BinaryHeap<OrderedNode<u64>> = BinaryHeap::new();
+        // Reused visited bitset: cleared incrementally on drop, so a search
+        // costs only the bits it touched instead of zeroing `num_nodes` bytes.
+        let mut visited_generator = self
+            .inner
+            .visited_generator_queue
+            .pop()
+            .unwrap_or_else(|| VisitedGenerator::new(image.num_nodes as usize));
+        let mut visited = visited_generator.generate(image.num_nodes as usize);
+        let (entry_page, _) = crate::vector::diskann::layout::sector_slot(
+            image.entry_point,
+            image.nodes_per_sector as usize,
+        )?;
+        // The entry sector is always needed, so pin it in the page cache.
         {
             let mut cache =
                 self.inner.node_cache.lock().map_err(|_| {
                     Error::internal("DiskANN page cache lock was poisoned".to_string())
                 })?;
-            if let Some(page) = cache.get(sector_id) {
-                return Ok((page, slot));
+            cache.pin(entry_page);
+        }
+
+        let entry = image.entry_point;
+        let entry_nodes = self.load_nodes(source, image, &[entry]).await?;
+        let entry_node = entry_nodes
+            .first()
+            .ok_or_else(|| Error::index(format!("disk entry {entry} was not loaded")))?;
+        let (entry_dist, entry_row) =
+            score_disk_node(held_node(image, entry_node)?, entry, code_len, score)?;
+        visited.insert(entry);
+        candidates.push(Reverse(OrderedNode::new(entry, entry_dist)));
+        if self.keep_row(entry, entry_row, accept_row) {
+            results.push(OrderedNode::new(entry_row, entry_dist));
+        }
+
+        let beam_width = params.beam_width.max(1);
+        let l_search = params.l_search;
+        while candidates.peek().is_some() {
+            let beam = take_beam(&mut candidates, &results, beam_width, l_search);
+            if beam.is_empty() {
+                break;
+            }
+            let beam_nodes = self.load_nodes(source, image, &beam).await?;
+            let mut neighbors = Vec::new();
+            for node in &beam_nodes {
+                for &neighbor in held_node(image, node)?.neighbors() {
+                    if neighbor as usize >= image.num_nodes as usize
+                        || visited.contains(neighbor)
+                    {
+                        continue;
+                    }
+                    visited.insert(neighbor);
+                    neighbors.push(neighbor);
+                }
+            }
+            // Hold every page this round needs before scoring. A later insert
+            // can evict an earlier page from the cache; the `Arc` kept here
+            // still has the bytes, so scoring does not read the sector again.
+            let neighbor_nodes = self.load_nodes(source, image, &neighbors).await?;
+            for node in &neighbor_nodes {
+                let (dist, row_id) =
+                    score_disk_node(held_node(image, node)?, node.id, code_len, score)?;
+                admit_disk_candidate(
+                    &mut candidates,
+                    &mut results,
+                    l_search,
+                    node.id,
+                    dist,
+                    row_id,
+                    self.keep_row(node.id, row_id, accept_row),
+                );
             }
         }
-        // A page preloaded by `cache_nodes` can already have been evicted by
-        // the time it is read: partitions whose graph exceeds the page budget
-        // churn the LRU, and a later preload batch may evict an earlier one.
-        // Fall back to reading the sector again on demand.
-        let bytes = source.read_sector(sector_id).await?;
-        let page = {
+        let mut hits: Vec<OrderedNode<u64>> = results.drain().collect();
+        hits.sort_unstable();
+        drop(visited);
+        let _ = self.inner.visited_generator_queue.push(visited_generator);
+        disk_hits_to_batch(hits, k, params)
+    }
+
+    /// Load `ids` through the page cache, reading each missing sector once.
+    /// Returned pages stay alive after the cache lock is dropped, including
+    /// pages the cache then evicts.
+    ///
+    /// All missing sectors of one call are fetched with a single
+    /// [`disk::SectorSource::read_sectors`] request, so adjacent sectors can
+    /// be coalesced into one large read by the source.
+    async fn load_nodes(
+        &self,
+        source: &dyn disk::SectorSource,
+        image: &DiskSectorImage,
+        ids: &[NodeId],
+    ) -> Result<Vec<HeldNode>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let per = image.nodes_per_sector as usize;
+        let mut wanted = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let (sector_id, slot) = crate::vector::diskann::layout::sector_slot(id, per)?;
+            wanted.push((id, sector_id, slot));
+        }
+        let mut sector_ids: Vec<u32> = wanted.iter().map(|&(_, sector, _)| sector).collect();
+        sector_ids.sort_unstable();
+        sector_ids.dedup();
+
+        // Which sectors still need a read? The lock is held only for the check.
+        let missing: Vec<u32> = {
+            let cache =
+                self.inner.node_cache.lock().map_err(|_| {
+                    Error::internal("DiskANN page cache lock was poisoned".to_string())
+                })?;
+            sector_ids
+                .iter()
+                .copied()
+                .filter(|&sector_id| !cache.contains(sector_id))
+                .collect()
+        };
+
+        // Batched fetch of every missing sector. The pages stay alive through
+        // the `Arc` below even when the cache evicts them right away.
+        let mut read_pages: Vec<(u32, Arc<disk::Sector>)> = Vec::new();
+        if !missing.is_empty() {
+            let sectors = source.read_sectors(&missing).await?;
+            if sectors.len() != missing.len() {
+                return Err(Error::internal(format!(
+                    "sector source returned {} sectors for {} requested",
+                    sectors.len(),
+                    missing.len()
+                )));
+            }
+            read_pages = Vec::with_capacity(missing.len());
+            for (sector_id, bytes) in missing.iter().copied().zip(sectors) {
+                read_pages.push((sector_id, Arc::new(disk::Sector::from_bytes(bytes)?)));
+            }
+            {
+                let mut cache =
+                    self.inner.node_cache.lock().map_err(|_| {
+                        Error::internal("DiskANN page cache lock was poisoned".to_string())
+                    })?;
+                for (sector_id, page) in &read_pages {
+                    cache.insert(*sector_id, page.clone());
+                }
+            }
+        }
+
+        // One pass in ascending sector order over the freshly read pages and
+        // the cache, so `pages` comes out sorted. Sectors evicted between the
+        // miss check and now (a concurrent search raced the budget) are
+        // re-read below.
+        let mut pages: Vec<(u32, Arc<disk::Sector>)> = Vec::with_capacity(sector_ids.len());
+        let mut absent: Vec<u32> = Vec::new();
+        {
             let mut cache =
                 self.inner.node_cache.lock().map_err(|_| {
                     Error::internal("DiskANN page cache lock was poisoned".to_string())
                 })?;
-            disk::insert_sector(&mut cache, sector_id, &bytes)?
-        };
-        Ok((page, slot))
-    }
-
-    async fn neighbor_ids(
-        &self,
-        source: &dyn disk::SectorSource,
-        image: &disk::DiskSectorImage,
-        id: NodeId,
-    ) -> Result<Vec<NodeId>> {
-        let (page, slot) = self.cached_page(source, image, id).await?;
-        let node = disk::node_in_sector(
-            page.bytes(),
-            slot,
-            image.node_len as usize,
-            image.max_degree as usize,
-            image.code_len as usize,
-        )?;
-        Ok(node.neighbors().to_vec())
-    }
-
-    async fn cached_score(
-        &self,
-        source: &dyn disk::SectorSource,
-        image: &disk::DiskSectorImage,
-        id: NodeId,
-        code_len: usize,
-        score: &CodeScoreFn,
-    ) -> Result<(OrderedFloat, u64)> {
-        let (page, slot) = self.cached_page(source, image, id).await?;
-        let node = disk::node_in_sector(
-            page.bytes(),
-            slot,
-            image.node_len as usize,
-            image.max_degree as usize,
-            image.code_len as usize,
-        )?;
-        if node.code().len() != code_len {
-            return Err(Error::index(format!(
-                "disk node {id} code len {} != {code_len}",
-                node.code().len()
-            )));
+            let mut next_read = 0;
+            for &sector_id in &sector_ids {
+                if next_read < read_pages.len() && read_pages[next_read].0 == sector_id {
+                    pages.push(read_pages[next_read].clone());
+                    next_read += 1;
+                } else if let Some(page) = cache.get(sector_id) {
+                    pages.push((sector_id, page));
+                } else {
+                    absent.push(sector_id);
+                }
+            }
         }
-        Ok((score(node.code()).into(), node.row_id()))
+
+        if !absent.is_empty() {
+            // Lost the race with another search's eviction after the miss
+            // check. Read again and keep this copy for the caller.
+            let sectors = source.read_sectors(&absent).await?;
+            if sectors.len() != absent.len() {
+                return Err(Error::internal(format!(
+                    "sector source returned {} sectors for {} requested",
+                    sectors.len(),
+                    absent.len()
+                )));
+            }
+            let mut reread = Vec::with_capacity(absent.len());
+            for (sector_id, bytes) in absent.iter().copied().zip(sectors) {
+                reread.push((sector_id, Arc::new(disk::Sector::from_bytes(bytes)?)));
+            }
+            {
+                let mut cache =
+                    self.inner.node_cache.lock().map_err(|_| {
+                        Error::internal("DiskANN page cache lock was poisoned".to_string())
+                    })?;
+                for (sector_id, page) in &reread {
+                    cache.insert(*sector_id, page.clone());
+                }
+            }
+            pages = merge_sorted_pages(pages, reread);
+        }
+
+        let mut held = Vec::with_capacity(wanted.len());
+        for (id, sector_id, slot) in wanted {
+            let page = pages
+                .binary_search_by(|(stored, _)| stored.cmp(&sector_id))
+                .ok()
+                .and_then(|index| pages.get(index).map(|(_, page)| page.clone()))
+                .ok_or_else(|| {
+                    Error::internal(format!(
+                        "disk sector {sector_id} of node {id} was loaded but not retained"
+                    ))
+                })?;
+            held.push(HeldNode { id, page, slot });
+        }
+        Ok(held)
     }
 
     /// Disk graph with sector placement and no Arrow adjacency loaded.
@@ -467,7 +514,8 @@ impl DeepSizeOf for VamanaCore {
                 .as_ref()
                 .map(|image| image.deep_size_of_children(context))
                 .unwrap_or(0)
-        // Skipping the visited_generator_queue
+        // Skipping the visited_generator_queue and the page cache, which is
+        // bounded by PAGE_CACHE_BUDGET_BYTES.
     }
 }
 
@@ -1234,6 +1282,109 @@ impl Vamana {
     }
 }
 
+fn held_node<'a>(
+    image: &DiskSectorImage,
+    node: &'a HeldNode,
+) -> Result<super::layout::NodeRef<'a>> {
+    disk::node_in_sector(
+        node.page.bytes(),
+        node.slot,
+        image.node_len as usize,
+        image.max_degree as usize,
+        image.code_len as usize,
+    )
+}
+
+/// Merge two page lists that are each sorted by sector id into one sorted
+/// list. The lists are disjoint by construction: `b` holds re-read copies of
+/// sectors that are absent from `a`.
+fn merge_sorted_pages(
+    a: Vec<(u32, Arc<disk::Sector>)>,
+    b: Vec<(u32, Arc<disk::Sector>)>,
+) -> Vec<(u32, Arc<disk::Sector>)> {
+    let mut merged = Vec::with_capacity(a.len() + b.len());
+    let mut b_iter = b.into_iter().peekable();
+    for (sector_id, page) in a {
+        while b_iter
+            .peek()
+            .is_some_and(|(next_sector, _)| *next_sector < sector_id)
+        {
+            merged.push(b_iter.next().expect("peeked item exists"));
+        }
+        merged.push((sector_id, page));
+    }
+    merged.extend(b_iter);
+    merged
+}
+
+fn score_disk_node(
+    node: super::layout::NodeRef<'_>,
+    id: NodeId,
+    code_len: usize,
+    score: &CodeScoreFn,
+) -> Result<(OrderedFloat, u64)> {
+    if node.code().len() != code_len {
+        return Err(Error::index(format!(
+            "disk node {id} code len {} != {code_len}",
+            node.code().len()
+        )));
+    }
+    Ok((score(node.code()).into(), node.row_id()))
+}
+
+fn take_beam(
+    candidates: &mut BinaryHeap<Reverse<OrderedNode>>,
+    results: &BinaryHeap<OrderedNode<u64>>,
+    beam_width: usize,
+    l_search: usize,
+) -> Vec<NodeId> {
+    let mut beam = Vec::new();
+    while beam.len() < beam_width {
+        let Some(Reverse(current)) = candidates.pop() else {
+            break;
+        };
+        let furthest = results
+            .peek()
+            .map(|node| node.dist)
+            .unwrap_or(OrderedFloat(f32::INFINITY));
+        if current.dist > furthest && results.len() == l_search {
+            if beam.is_empty() {
+                candidates.clear();
+            }
+            break;
+        }
+        beam.push(current.id);
+    }
+    beam
+}
+
+fn admit_disk_candidate(
+    candidates: &mut BinaryHeap<Reverse<OrderedNode>>,
+    results: &mut BinaryHeap<OrderedNode<u64>>,
+    l_search: usize,
+    neighbor: NodeId,
+    dist: OrderedFloat,
+    row_id: u64,
+    keep: bool,
+) {
+    let furthest = results
+        .peek()
+        .map(|node| node.dist)
+        .unwrap_or(OrderedFloat(f32::INFINITY));
+    if dist <= furthest || results.len() < l_search {
+        if keep {
+            let hit = OrderedNode::new(row_id, dist);
+            if results.len() < l_search {
+                results.push(hit);
+            } else if hit.dist < furthest {
+                results.pop();
+                results.push(hit);
+            }
+        }
+        candidates.push(Reverse(OrderedNode::new(neighbor, dist)));
+    }
+}
+
 fn disk_hits_to_batch(
     results: Vec<OrderedNode<u64>>,
     k: usize,
@@ -1280,6 +1431,9 @@ pub(crate) fn results_to_batch(
     )?)
 }
 
+// The `Vamana::` paths below are deliberate: writing `Self::` would forward
+// back into this trait impl instead of the inherent method of the same name.
+#[allow(clippy::use_self)]
 impl IvfSubIndex for Vamana {
     type BuildParams = DiskannBuildParams;
     type QueryParams = DiskannQueryParams;
@@ -1410,7 +1564,7 @@ impl IvfSubIndex for Vamana {
         Ok(with_packed(self, packed))
     }
 
-    fn search_from_source(
+    async fn search_from_source(
         &self,
         source: &dyn disk::SectorSource,
         k: usize,
@@ -1420,18 +1574,16 @@ impl IvfSubIndex for Vamana {
         upper_bound: Option<f32>,
         score: Arc<dyn Fn(&[u8]) -> f32 + Send + Sync>,
         accept_row: Arc<dyn Fn(u64) -> bool + Send + Sync>,
-    ) -> impl std::future::Future<Output = Result<RecordBatch>> + Send {
-        async move {
-            let params = DiskannQueryParams {
-                l_search,
-                lower_bound,
-                upper_bound,
-                dist_q_c: 0.0,
-                approx_mode: crate::vector::ApproxMode::Normal,
-                beam_width,
-            };
-            Vamana::search_from_source(self, source, k, &params, &score, &accept_row).await
-        }
+    ) -> Result<RecordBatch> {
+        let params = DiskannQueryParams {
+            l_search,
+            lower_bound,
+            upper_bound,
+            dist_q_c: 0.0,
+            approx_mode: crate::vector::ApproxMode::Normal,
+            beam_width,
+        };
+        Vamana::search_from_source(self, source, k, &params, &score, &accept_row).await
     }
 
     fn schema() -> arrow_schema::SchemaRef {
@@ -1533,9 +1685,10 @@ impl IvfSubIndex for Vamana {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use arrow_array::{ArrayRef, FixedSizeListArray, Float32Array, RecordBatch};
+    use bytes::Bytes;
     use lance_arrow::FixedSizeListArrayExt;
     use lance_linalg::distance::DistanceType;
     use lance_testing::datagen::generate_random_array;
@@ -2217,7 +2370,7 @@ mod tests {
         let vamana = with_packed(
             vamana,
             crate::vector::diskann::disk::DiskSectorImage {
-                bytes: Vec::new(),
+                bytes: Bytes::new(),
                 row_ids: image.row_ids.clone(),
                 new_to_old: Vec::new(),
                 entry_point: image.entry_point,
@@ -2280,5 +2433,153 @@ mod tests {
 
     fn disk_sector_len() -> usize {
         crate::vector::diskann::layout::SECTOR_LEN
+    }
+
+    /// Counts reads of each sector. The cache sits in front of a real source,
+    /// so this one is the source itself.
+    struct SectorReadCounts {
+        bytes: Bytes,
+        counts: Mutex<Vec<u32>>,
+    }
+
+    impl SectorReadCounts {
+        fn new(bytes: Bytes) -> Self {
+            let n = bytes.len() / disk_sector_len();
+            Self {
+                bytes,
+                counts: Mutex::new(vec![0; n]),
+            }
+        }
+
+        fn counts(&self) -> Vec<u32> {
+            self.counts.lock().expect("sector read counts").clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::vector::diskann::disk::SectorSource for SectorReadCounts {
+        async fn read_sector(&self, sector_id: u32) -> lance_core::Result<Bytes> {
+            let start = sector_id as usize * disk_sector_len();
+            let end = start + disk_sector_len();
+            let sector = self.bytes.get(start..end).ok_or_else(|| {
+                lance_core::Error::invalid_input(format!(
+                    "sector {sector_id} is outside an image of {} bytes",
+                    self.bytes.len()
+                ))
+            })?;
+            let mut counts = self.counts.lock().map_err(|_| {
+                lance_core::Error::internal("sector read counts were poisoned".to_string())
+            })?;
+            counts[sector_id as usize] += 1;
+            Ok(Bytes::copy_from_slice(sector))
+        }
+    }
+
+    fn shell_over_image_with_params(
+        image: crate::vector::diskann::disk::DiskSectorImage,
+        page_capacity: Option<usize>,
+        params: DiskannBuildParams,
+    ) -> (super::Vamana, Bytes) {
+        use super::{from_parts, with_packed, with_placement};
+        use crate::vector::diskann::disk::DiskPlacement;
+
+        let bytes = image.bytes.clone();
+        let num_sectors = (bytes.len() / disk_sector_len()) as u32;
+        let vamana = from_parts(
+            params,
+            super::VamanaGraph::Built(super::VamanaGraphBuilder::with_capacity(0)),
+            image.entry_point,
+            Default::default(),
+        );
+        let vamana = with_packed(
+            vamana,
+            crate::vector::diskann::disk::DiskSectorImage {
+                bytes: Bytes::new(),
+                row_ids: image.row_ids.clone(),
+                new_to_old: Vec::new(),
+                entry_point: image.entry_point,
+                node_len: image.node_len,
+                nodes_per_sector: image.nodes_per_sector,
+                max_degree: image.max_degree,
+                code_len: image.code_len,
+                num_nodes: image.num_nodes,
+            },
+        );
+        let mut vamana = with_placement(
+            vamana,
+            DiskPlacement {
+                sector_buffer_base: 0,
+                num_sectors,
+                entry_point: image.entry_point,
+                node_len: image.node_len,
+                nodes_per_sector: image.nodes_per_sector,
+                max_degree: image.max_degree,
+                code_len: image.code_len,
+                num_nodes: image.num_nodes,
+            },
+        );
+        if let Some(pages) = page_capacity {
+            let core = Arc::get_mut(&mut vamana.inner).expect("sole owner after construction");
+            core.node_cache = Mutex::new(
+                crate::vector::diskann::disk::PageCache::with_page_capacity(pages),
+            );
+        }
+        (vamana, bytes)
+    }
+
+    fn id_score() -> super::CodeScoreFn {
+        Arc::new(|code| f32::from_le_bytes(code[..4].try_into().unwrap()))
+    }
+
+    /// Scoring a round must use the pages just read. A cache smaller than the
+    /// round used to evict those pages and read them again inside `cached_score`.
+    #[tokio::test]
+    async fn disk_round_does_not_reread_pages_it_just_loaded() {
+        use crate::vector::diskann::params::DiskannPageOrder;
+
+        // Two nodes per sector, one more sector than the 8 MiB budget, so this
+        // graph stays on the page-cache path.
+        let nodes_per_sector = 2;
+        let budget_pages =
+            crate::vector::diskann::disk::PAGE_CACHE_BUDGET_BYTES / disk_sector_len();
+        let n = (budget_pages + 1) * nodes_per_sector;
+        let mut neighbors = vec![Vec::new(); n];
+        neighbors[0] = vec![2, 4, 6, 8];
+        let row_ids: Vec<u64> = (0..n as u64).map(|id| 1000 + id).collect();
+        let codes: Vec<Vec<u8>> = (0..n)
+            .map(|id| (id as f32).to_le_bytes().to_vec())
+            .collect();
+        let image = crate::vector::diskann::disk::pack_disk_graph(
+            &neighbors,
+            0,
+            &codes,
+            &row_ids,
+            400,
+            DiskannPageOrder::Identity,
+        )
+        .unwrap();
+        assert_eq!(image.nodes_per_sector, 2);
+        assert!(image.bytes.len() > crate::vector::diskann::disk::PAGE_CACHE_BUDGET_BYTES);
+
+        let (vamana, bytes) =
+            shell_over_image_with_params(image, Some(2), DiskannBuildParams::default());
+        let source = SectorReadCounts::new(bytes);
+        let params = DiskannQueryParams {
+            l_search: 1,
+            lower_bound: None,
+            upper_bound: None,
+            dist_q_c: 0.0,
+            approx_mode: crate::vector::ApproxMode::Normal,
+            beam_width: 4,
+        };
+        let accept: Arc<dyn Fn(u64) -> bool + Send + Sync> = Arc::new(|_| true);
+        let batch = vamana
+            .search_from_source(&source, 1, &params, &id_score(), &accept)
+            .await
+            .unwrap();
+        assert_eq!(batch.num_rows(), 1);
+        // Node 2 lives on sector 1. The round reads it to score, and must not
+        // read it again after a later page in the same round evicts it.
+        assert_eq!(source.counts()[1], 1, "counts={:?}", &source.counts()[..6]);
     }
 }

@@ -12,6 +12,10 @@ categories.workspace = true
 rust-version.workspace = true
 
 [[example]]
+name = "diskann_search_bench"
+path = "src/diskann_search_bench.rs"
+
+[[example]]
 name = "full_text_search"
 path = "src/full_text_search.rs"
 
