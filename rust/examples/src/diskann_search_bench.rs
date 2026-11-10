@@ -17,8 +17,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
-use arrow::array::{Array, ArrayRef, FixedSizeListArray, Float32Array, UInt64Array};
 use arrow::array::RecordBatchIterator;
+use arrow::array::{Array, ArrayRef, FixedSizeListArray, Float32Array, UInt64Array};
 use arrow::record_batch::{RecordBatch, RecordBatchReader};
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use clap::{Parser, ValueEnum};
@@ -29,14 +29,12 @@ use lance::index::DatasetIndexExt;
 use lance::index::vector::VectorIndexParams;
 use lance_index::IndexType;
 use lance_index::vector::bq::{RQBuildParams, RQRotationType};
-use lance_index::vector::diskann::{
-    DiskannBuildParams, DiskannPageOrder, DiskannStorageType,
-};
+use lance_index::vector::diskann::{DiskannBuildParams, DiskannPageOrder, DiskannStorageType};
 use lance_index::vector::ivf::IvfBuildParams;
 use lance_linalg::distance::MetricType;
 use rand::SeedableRng;
-use rand::rngs::StdRng;
 use rand::distr::{Distribution, StandardUniform};
+use rand::rngs::StdRng;
 
 const BASE_FILE: &str = "base.lance";
 const VECTOR_COLUMN: &str = "vector";
@@ -131,7 +129,10 @@ struct Args {
 fn vector_schema(dim: usize) -> Arc<ArrowSchema> {
     Arc::new(ArrowSchema::new(vec![Field::new(
         VECTOR_COLUMN,
-        DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), dim as i32),
+        DataType::FixedSizeList(
+            Arc::new(Field::new("item", DataType::Float32, true)),
+            dim as i32,
+        ),
         false,
     )]))
 }
@@ -239,20 +240,16 @@ async fn build_dataset(args: &Args) -> Dataset {
     let mut written = 0usize;
     while written < nvecs {
         let rows = chunk.min(nvecs - written);
-        let values = clustered_unit_vectors(
-            &mut rng,
-            &centers,
-            args.clusters,
-            rows,
-            dim,
-            args.noise,
-        );
+        let values =
+            clustered_unit_vectors(&mut rng, &centers, args.clusters, rows, dim, args.noise);
         batches.push(batch_from_values(&values, dim));
         written += rows;
     }
     let schema = vector_schema(dim);
-    let reader: Box<dyn RecordBatchReader + Send> =
-        Box::new(RecordBatchIterator::new(batches.into_iter().map(Ok), schema));
+    let reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+        batches.into_iter().map(Ok),
+        schema,
+    ));
     let dataset = Dataset::write(
         reader,
         &uri,
@@ -392,7 +389,10 @@ async fn brute_force_ground_truth(
             .map(|handle| handle.join().expect("gt thread"))
             .collect()
     });
-    println!("[gt] ground truth ready in {:.1}s", started.elapsed().as_secs_f32());
+    println!(
+        "[gt] ground truth ready in {:.1}s",
+        started.elapsed().as_secs_f32()
+    );
     truth
 }
 
@@ -439,7 +439,10 @@ async fn run_search(args: &Args, dataset: &mut Dataset) {
         dim,
         args.noise,
     );
-    let queries: Vec<Vec<f32>> = query_values.chunks_exact(dim).map(<[f32]>::to_vec).collect();
+    let queries: Vec<Vec<f32>> = query_values
+        .chunks_exact(dim)
+        .map(<[f32]>::to_vec)
+        .collect();
 
     let truth = if args.gt_queries > 0 {
         let used = args.gt_queries.min(queries.len());
@@ -524,7 +527,9 @@ async fn run_search(args: &Args, dataset: &mut Dataset) {
                 p50,
                 p95,
                 mean,
-                recall.map(|value| format!("{value:.4}")).unwrap_or_else(|| "na".to_string()),
+                recall
+                    .map(|value| format!("{value:.4}"))
+                    .unwrap_or_else(|| "na".to_string()),
                 result_hash
             );
         }

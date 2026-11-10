@@ -141,8 +141,10 @@ impl<S: SectorSource> SectorSource for CountingSectorSource<S> {
     }
 
     async fn read_sectors(&self, sector_ids: &[u32]) -> Result<Vec<Bytes>> {
-        self.reads
-            .fetch_add(sector_ids.len() as u32, std::sync::atomic::Ordering::Relaxed);
+        self.reads.fetch_add(
+            sector_ids.len() as u32,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         self.inner.read_sectors(sector_ids).await
     }
 }

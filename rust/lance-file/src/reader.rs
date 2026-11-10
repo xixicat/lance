@@ -1834,10 +1834,8 @@ impl DecodeEngine {
             }
 
             let requests = groups.iter().map(|group| {
-                self.scheduler.submit_request(
-                    group.iter().map(|(_, range)| range.clone()).collect(),
-                    0,
-                )
+                self.scheduler
+                    .submit_request(group.iter().map(|(_, range)| range.clone()).collect(), 0)
             });
             let group_bytes = futures::future::try_join_all(requests).await?;
             for (group, bytes_vec) in groups.iter().zip(group_bytes) {
@@ -4562,9 +4560,7 @@ mod tests {
     async fn test_read_global_buffers_matches_single_reads() {
         let fs = FsFixture::default();
         // Four sector-sized buffers, like a DiskANN sector image.
-        let buffers: Vec<Bytes> = (1u8..=4)
-            .map(|i| Bytes::from(vec![i; 4096]))
-            .collect();
+        let buffers: Vec<Bytes> = (1u8..=4).map(|i| Bytes::from(vec![i; 4096])).collect();
         write_file_with_global_buffers(&fs, &buffers).await;
 
         let file_scheduler = fs
@@ -4589,7 +4585,10 @@ mod tests {
         assert_eq!(batched.len(), indices.len());
         for (i, bytes) in batched.iter().enumerate() {
             let single = file_reader.read_global_buffer(indices[i]).await.unwrap();
-            assert_eq!(bytes, &single, "buffer {i} differs between batch and single read");
+            assert_eq!(
+                bytes, &single,
+                "buffer {i} differs between batch and single read"
+            );
             assert_eq!(bytes, &buffers[i]);
         }
 

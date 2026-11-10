@@ -237,9 +237,7 @@ impl Vamana {
             let mut neighbors = Vec::new();
             for node in &beam_nodes {
                 for &neighbor in held_node(image, node)?.neighbors() {
-                    if neighbor as usize >= image.num_nodes as usize
-                        || visited.contains(neighbor)
-                    {
+                    if neighbor as usize >= image.num_nodes as usize || visited.contains(neighbor) {
                         continue;
                     }
                     visited.insert(neighbor);
@@ -327,10 +325,9 @@ impl Vamana {
                 read_pages.push((sector_id, Arc::new(disk::Sector::from_bytes(bytes)?)));
             }
             {
-                let mut cache =
-                    self.inner.node_cache.lock().map_err(|_| {
-                        Error::internal("DiskANN page cache lock was poisoned".to_string())
-                    })?;
+                let mut cache = self.inner.node_cache.lock().map_err(|_| {
+                    Error::internal("DiskANN page cache lock was poisoned".to_string())
+                })?;
                 for (sector_id, page) in &read_pages {
                     cache.insert(*sector_id, page.clone());
                 }
@@ -377,10 +374,9 @@ impl Vamana {
                 reread.push((sector_id, Arc::new(disk::Sector::from_bytes(bytes)?)));
             }
             {
-                let mut cache =
-                    self.inner.node_cache.lock().map_err(|_| {
-                        Error::internal("DiskANN page cache lock was poisoned".to_string())
-                    })?;
+                let mut cache = self.inner.node_cache.lock().map_err(|_| {
+                    Error::internal("DiskANN page cache lock was poisoned".to_string())
+                })?;
                 for (sector_id, page) in &reread {
                     cache.insert(*sector_id, page.clone());
                 }

@@ -150,6 +150,37 @@ pub trait Reader: std::fmt::Debug + Send + Sync + DeepSizeOf {
     /// TODO: change to read_at()?
     fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, object_store::Result<Bytes>>;
 
+    /// Read multiple ranges of bytes from the object.
+    ///
+    /// Returns one [`Bytes`] per requested range, in request order. The ranges
+    /// do not need to be sorted. The default implementation issues one
+    /// [`Self::get_range`] per range, concurrently. Readers whose storage can
+    /// serve several ranges with fewer dispatches (e.g. local files) override
+    /// this and report [`Self::prefers_batched_ranges`].
+    fn get_ranges(
+        &self,
+        ranges: &[Range<usize>],
+    ) -> BoxFuture<'static, object_store::Result<Vec<Bytes>>> {
+        let futures = ranges
+            .iter()
+            .cloned()
+            .map(|range| self.get_range(range))
+            .collect::<Vec<_>>();
+        Box::pin(futures::future::try_join_all(futures))
+    }
+
+    /// Whether [`Self::get_ranges`] is cheaper than one [`Self::get_range`]
+    /// dispatch per range.
+    ///
+    /// When true, the I/O scheduler submits a multi-range request as a single
+    /// batched read instead of one scheduled task per range. This matters for
+    /// storage where a batch of reads can share a single dispatch: a local file
+    /// reader, for example, pays one `spawn_blocking` per batch instead of one
+    /// per range.
+    fn prefers_batched_ranges(&self) -> bool {
+        false
+    }
+
     /// Read all bytes from the object.
     ///
     /// By default this reads the size in a separate IOP but some implementations

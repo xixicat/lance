@@ -478,8 +478,11 @@ impl<F: FnOnce(Response) + Send> DataSink for MutableBatch<F> {
 
 struct IoTask {
     reader: Arc<dyn Reader>,
-    to_read: Range<u64>,
-    when_done: Box<dyn FnOnce(Result<Bytes>) + Send>,
+    /// The range(s) to read. More than one range means a batched read: all
+    /// ranges are fetched with a single reader dispatch.
+    to_read: Vec<Range<u64>>,
+    /// Receives one buffer per range in `to_read`, in the same order.
+    when_done: Box<dyn FnOnce(Result<Vec<Bytes>>) + Send>,
     priority: u128,
     bypass_backpressure: bool,
 }
@@ -527,7 +530,10 @@ impl Ord for IoTask {
 
 impl IoTask {
     fn num_bytes(&self) -> u64 {
-        self.to_read.end - self.to_read.start
+        self.to_read
+            .iter()
+            .map(|range| range.end - range.start)
+            .sum()
     }
     fn cancel(self) {
         (self.when_done)(Err(Error::internal(
@@ -537,30 +543,70 @@ impl IoTask {
 
     async fn run(self) {
         let file_path = self.reader.path().as_ref();
-        let num_bytes = self.num_bytes();
-        let bytes = if self.to_read.start == self.to_read.end {
-            Ok(Bytes::new())
+        let num_ranges = self.to_read.len();
+        let total_bytes = self.num_bytes();
+        let range_start = self.to_read.first().map(|range| range.start).unwrap_or(0);
+        let range_end = self.to_read.last().map(|range| range.end).unwrap_or(0);
+        let bytes = if num_ranges == 1 {
+            let range = &self.to_read[0];
+            if range.start == range.end {
+                Ok(vec![Bytes::new()])
+            } else {
+                let num_bytes = range.end - range.start;
+                let bytes_fut = self
+                    .reader
+                    .get_range(range.start as usize..range.end as usize);
+                IOPS_COUNTER.fetch_add(1, Ordering::Release);
+                bytes_fut
+                    .inspect(move |_| {
+                        BYTES_READ_COUNTER.fetch_add(num_bytes, Ordering::Release);
+                    })
+                    .await
+                    .map_err(Error::from)
+                    .and_then(|bytes| validate_read_length(self.reader.path(), range, bytes))
+                    .map(|bytes| vec![bytes])
+            }
         } else {
-            let bytes_fut = self
-                .reader
-                .get_range(self.to_read.start as usize..self.to_read.end as usize);
-            IOPS_COUNTER.fetch_add(1, Ordering::Release);
-            let num_bytes = self.num_bytes();
-            bytes_fut
+            // Batched read: one dispatch for every range in the request.
+            let expected = self.to_read.clone();
+            let ranges: Vec<Range<usize>> = self
+                .to_read
+                .iter()
+                .map(|range| range.start as usize..range.end as usize)
+                .collect();
+            IOPS_COUNTER.fetch_add(num_ranges as u64, Ordering::Release);
+            self.reader
+                .get_ranges(&ranges)
                 .inspect(move |_| {
-                    BYTES_READ_COUNTER.fetch_add(num_bytes, Ordering::Release);
+                    BYTES_READ_COUNTER.fetch_add(total_bytes, Ordering::Release);
                 })
                 .await
                 .map_err(Error::from)
-                .and_then(|bytes| validate_read_length(self.reader.path(), &self.to_read, bytes))
+                .and_then(|buffers| {
+                    if buffers.len() != expected.len() {
+                        return Err(Error::io(format!(
+                            "I/O request for file {} and {} ranges returned {} buffers",
+                            self.reader.path(),
+                            expected.len(),
+                            buffers.len()
+                        )));
+                    }
+                    buffers
+                        .into_iter()
+                        .zip(expected.iter())
+                        .map(|(buffer, range)| {
+                            validate_read_length(self.reader.path(), range, buffer)
+                        })
+                        .collect()
+                })
         };
         // Emit per-file I/O trace event only when tracing is enabled
         tracing::trace!(
             file = file_path,
-            bytes_read = num_bytes,
-            requests = 1,
-            range_start = self.to_read.start,
-            range_end = self.to_read.end,
+            bytes_read = total_bytes,
+            requests = num_ranges,
+            range_start,
+            range_end,
             "File I/O completed"
         );
         (self.when_done)(bytes);
@@ -1003,41 +1049,101 @@ impl ScanScheduler {
     ) {
         let num_iops = request.len() as u32;
 
+        // A reader that batches multiple ranges into one dispatch gets the
+        // whole request as a single task. Every other reader gets one task per
+        // range so queue admission still throttles the individual reads.
+        let batched = reader.prefers_batched_ranges() && request.len() > 1;
+
         let when_all_io_done = move |bytes_and_permits| {
             // We don't care if the receiver has given up so discard the result
             let _ = tx.send(bytes_and_permits);
         };
 
+        // `num_reqs` counts queue slots the request occupies: one admission
+        // and one `priorities_in_flight` entry per task, refunded once the
+        // response is consumed.
+        let num_tasks = if batched { 1 } else { request.len() };
+
         let dest = Arc::new(Mutex::new(Box::new(MutableBatch::new(
             when_all_io_done,
             num_iops,
             priority,
-            request.len(),
+            num_tasks,
             bypass_backpressure,
             io_queue.clone(),
         ))));
 
-        for (task_idx, iop) in request.into_iter().enumerate() {
-            let dest = dest.clone();
+        if batched {
             let io_queue_clone = io_queue.clone();
-            let num_bytes = iop.end - iop.start;
+            let range_lens: Vec<u64> = request
+                .iter()
+                .map(|range| range.end - range.start)
+                .collect();
             let task = IoTask {
-                reader: reader.clone(),
-                to_read: iop,
+                reader,
+                to_read: request,
                 priority,
                 bypass_backpressure,
-                when_done: Box::new(move |data| {
+                when_done: Box::new(move |result| {
                     io_queue_clone.on_iop_complete();
                     let mut dest = dest.lock().unwrap();
-                    let chunk = DataChunk {
-                        data,
-                        task_idx,
-                        num_bytes,
-                    };
-                    dest.deliver_data(chunk);
+                    match result {
+                        Ok(buffers) => {
+                            for (task_idx, (num_bytes, data)) in
+                                range_lens.into_iter().zip(buffers).enumerate()
+                            {
+                                let chunk = DataChunk {
+                                    data: Ok(data),
+                                    task_idx,
+                                    num_bytes,
+                                };
+                                dest.deliver_data(chunk);
+                            }
+                        }
+                        Err(err) => {
+                            // Delivering the error once is enough: the batch
+                            // reports the first error and undelivered slots
+                            // don't matter once one is set.
+                            let chunk = DataChunk {
+                                data: Err(err),
+                                task_idx: 0,
+                                num_bytes: 0,
+                            };
+                            dest.deliver_data(chunk);
+                        }
+                    }
                 }),
             };
             io_queue.push(task);
+        } else {
+            for (task_idx, iop) in request.into_iter().enumerate() {
+                let dest = dest.clone();
+                let io_queue_clone = io_queue.clone();
+                let num_bytes = iop.end - iop.start;
+                let task = IoTask {
+                    reader: reader.clone(),
+                    to_read: vec![iop],
+                    priority,
+                    bypass_backpressure,
+                    when_done: Box::new(move |result| {
+                        io_queue_clone.on_iop_complete();
+                        let mut dest = dest.lock().unwrap();
+                        // A single-range task still delivers a one-element vec.
+                        let data = result.and_then(|mut buffers| {
+                            buffers.pop().ok_or_else(|| {
+                                Error::internal("I/O task returned no buffers".to_string())
+                            })
+                        });
+                        let chunk = DataChunk {
+                            data,
+                            task_idx,
+                            num_bytes,
+                        };
+                        dest.deliver_data(chunk);
+                    }),
+                };
+                io_queue.push(task);
+            }
         }
     }
 
@@ -1381,7 +1487,7 @@ mod tests {
     use std::{collections::VecDeque, time::Duration};
 
     use futures::poll;
-    use lance_core::utils::tempfile::TempObjFile;
+    use lance_core::utils::tempfile::{TempFile, TempObjFile};
     use rand::RngCore;
     use rstest::rstest;
 
@@ -1390,6 +1496,7 @@ mod tests {
     use url::Url;
 
     use crate::{
+        local::LocalObjectReader,
         object_store::{DEFAULT_DOWNLOAD_RETRY_COUNT, DEFAULT_MAX_IOP_SIZE},
         testing::MockObjectStore,
     };
@@ -1402,7 +1509,7 @@ mod tests {
                 get_range_count: Arc::new(AtomicU64::new(0)),
                 path: Path::parse("test").unwrap(),
             }),
-            to_read: 0..1,
+            to_read: vec![0..1],
             when_done: Box::new(|_| {}),
             priority,
             bypass_backpressure,
@@ -2289,6 +2396,205 @@ mod tests {
         fn get_all(&self) -> futures::future::BoxFuture<'_, object_store::Result<Bytes>> {
             Box::pin(async { Ok(Bytes::from(vec![0u8; 1_000_000])) })
         }
+    }
+
+    /// A Reader that delegates to an inner reader and counts dispatches,
+    /// optionally reporting that multi-range requests should be batched.
+    #[derive(Debug)]
+    struct CountingReader {
+        inner: Arc<dyn Reader>,
+        get_range_count: Arc<AtomicU64>,
+        get_ranges_count: Arc<AtomicU64>,
+        batched: bool,
+        path: Path,
+    }
+
+    impl CountingReader {
+        fn new(inner: Arc<dyn Reader>, batched: bool) -> Self {
+            Self {
+                inner,
+                get_range_count: Arc::new(AtomicU64::new(0)),
+                get_ranges_count: Arc::new(AtomicU64::new(0)),
+                batched,
+                path: Path::parse("test").unwrap(),
+            }
+        }
+    }
+
+    impl lance_core::deepsize::DeepSizeOf for CountingReader {
+        fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
+            self.inner.deep_size_of_children(context)
+        }
+    }
+
+    impl Reader for CountingReader {
+        fn path(&self) -> &Path {
+            &self.path
+        }
+
+        fn block_size(&self) -> usize {
+            self.inner.block_size()
+        }
+
+        fn io_parallelism(&self) -> usize {
+            self.inner.io_parallelism()
+        }
+
+        fn size(&self) -> futures::future::BoxFuture<'_, object_store::Result<usize>> {
+            self.inner.size()
+        }
+
+        fn get_range(
+            &self,
+            range: Range<usize>,
+        ) -> futures::future::BoxFuture<'static, object_store::Result<Bytes>> {
+            self.get_range_count.fetch_add(1, Ordering::Release);
+            self.inner.get_range(range)
+        }
+
+        fn get_ranges(
+            &self,
+            ranges: &[Range<usize>],
+        ) -> futures::future::BoxFuture<'static, object_store::Result<Vec<Bytes>>> {
+            self.get_ranges_count.fetch_add(1, Ordering::Release);
+            self.inner.get_ranges(ranges)
+        }
+
+        fn get_all(&self) -> futures::future::BoxFuture<'_, object_store::Result<Bytes>> {
+            self.inner.get_all()
+        }
+
+        fn prefers_batched_ranges(&self) -> bool {
+            self.batched
+        }
+    }
+
+    /// A Reader that serves fixed data, does not override `get_ranges` (so the
+    /// trait default is used) and counts `get_range` calls.
+    #[derive(Debug)]
+    struct SimpleReader {
+        data: Bytes,
+        get_range_count: Arc<AtomicU64>,
+        path: Path,
+    }
+
+    impl lance_core::deepsize::DeepSizeOf for SimpleReader {
+        fn deep_size_of_children(&self, _context: &mut lance_core::deepsize::Context) -> usize {
+            0
+        }
+    }
+
+    impl Reader for SimpleReader {
+        fn path(&self) -> &Path {
+            &self.path
+        }
+
+        fn block_size(&self) -> usize {
+            4096
+        }
+
+        fn io_parallelism(&self) -> usize {
+            1
+        }
+
+        fn size(&self) -> futures::future::BoxFuture<'_, object_store::Result<usize>> {
+            let len = self.data.len();
+            Box::pin(async move { Ok(len) })
+        }
+
+        fn get_range(
+            &self,
+            range: Range<usize>,
+        ) -> futures::future::BoxFuture<'static, object_store::Result<Bytes>> {
+            self.get_range_count.fetch_add(1, Ordering::Release);
+            let data = self.data.slice(range);
+            Box::pin(async move { Ok(data) })
+        }
+
+        fn get_all(&self) -> futures::future::BoxFuture<'_, object_store::Result<Bytes>> {
+            let data = self.data.clone();
+            Box::pin(async move { Ok(data) })
+        }
+
+        fn prefers_batched_ranges(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn test_local_multi_range_request_single_dispatch() {
+        // A multi-range request against a real local reader is served by a
+        // single batched dispatch instead of one dispatch per range.
+        let temp = TempFile::default();
+        let data: Vec<u8> = (0..10_000).map(|i| (i % 251) as u8).collect();
+        std::fs::write(temp.std_path(), &data).unwrap();
+
+        let local_reader: Arc<dyn Reader> =
+            LocalObjectReader::open_local_path(temp.std_path(), 4096, Some(data.len()))
+                .await
+                .unwrap()
+                .into();
+        let reader = Arc::new(CountingReader::new(local_reader, true));
+
+        let obj_store = Arc::new(ObjectStore::memory());
+        let scheduler = ScanScheduler::new(obj_store, SchedulerConfig::default_for_testing());
+
+        let ranges = vec![100..200, 5_000..5_100, 9_900..10_000];
+        let buffers = scheduler
+            .submit_request(reader.clone(), ranges.clone(), 0, false)
+            .await
+            .unwrap();
+        assert_eq!(buffers.len(), 3);
+        for (range, bytes) in ranges.iter().zip(buffers.iter()) {
+            assert_eq!(
+                bytes.as_ref(),
+                &data[range.start as usize..range.end as usize]
+            );
+        }
+        assert_eq!(reader.get_ranges_count.load(Ordering::Acquire), 1);
+        assert_eq!(reader.get_range_count.load(Ordering::Acquire), 0);
+
+        // A second request reuses the per-range path only when the reader
+        // does not opt into batching.
+        let reader = Arc::new(CountingReader::new(reader.inner.clone(), false));
+        let buffers = scheduler
+            .submit_request(reader.clone(), ranges, 0, false)
+            .await
+            .unwrap();
+        assert_eq!(buffers.len(), 3);
+        assert_eq!(reader.get_range_count.load(Ordering::Acquire), 3);
+        assert_eq!(reader.get_ranges_count.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn test_batched_request_served_by_default_get_ranges() {
+        // A reader that opts into batching but does not override get_ranges
+        // still serves multi-range requests correctly through the trait
+        // default: one get_range per range.
+        let obj_store = Arc::new(ObjectStore::memory());
+        let scheduler = ScanScheduler::new(obj_store, SchedulerConfig::default_for_testing());
+
+        let data = Bytes::from((0..10_000u32).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+        let get_range_count = Arc::new(AtomicU64::new(0));
+        let reader: Arc<dyn Reader> = Arc::new(SimpleReader {
+            data: data.clone(),
+            get_range_count: get_range_count.clone(),
+            path: Path::parse("test").unwrap(),
+        });
+
+        let ranges = vec![100..200, 5_000..5_100, 9_900..10_000];
+        let buffers = scheduler
+            .submit_request(reader, ranges.clone(), 0, false)
+            .await
+            .unwrap();
+        assert_eq!(buffers.len(), 3);
+        for (range, bytes) in ranges.iter().zip(buffers.iter()) {
+            assert_eq!(
+                bytes.as_ref(),
+                &data[range.start as usize..range.end as usize]
+            );
+        }
+        assert_eq!(get_range_count.load(Ordering::Acquire), 3);
     }
 
     #[tokio::test]

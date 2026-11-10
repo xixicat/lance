@@ -208,6 +208,56 @@ pub(crate) async fn join_local_io<T>(
     }
 }
 
+/// Read several ranges from the same file, returning one buffer per range in
+/// request order.
+///
+/// The ranges are sorted and merged first, so overlapping or adjacent ranges
+/// cost a single `pread` and each result is a zero-copy slice of that read.
+fn read_ranges_at(file: &Arc<File>, ranges: &[Range<usize>]) -> std::io::Result<Vec<Bytes>> {
+    // (index into `ranges`, range), ordered by start offset so a single sweep
+    // can merge overlapping and adjacent ranges into one read.
+    let mut sorted: Vec<(usize, Range<usize>)> = ranges.iter().cloned().enumerate().collect();
+    sorted.sort_by_key(|(_, range)| range.start);
+
+    let mut buffers = vec![Bytes::new(); ranges.len()];
+    // (indices into `ranges` covered, merged range)
+    let mut merged: Vec<(Vec<usize>, Range<usize>)> = Vec::new();
+    for (idx, range) in sorted {
+        if range.is_empty() {
+            continue;
+        }
+        match merged.last_mut() {
+            Some((covered, merged_range)) if range.start <= merged_range.end => {
+                // Overlaps or touches the previous range: fold into its read.
+                merged_range.end = merged_range.end.max(range.end);
+                covered.push(idx);
+            }
+            _ => merged.push((vec![idx], range)),
+        }
+    }
+
+    for (covered, merged_range) in merged {
+        let mut buf = BytesMut::with_capacity(merged_range.len());
+        // SAFETY: `buf` is allocated with the required capacity above. It is
+        // fully written below and `read_exact_at` fails if the file is too
+        // short, so the bytes are always initialized before use.
+        unsafe { buf.set_len(merged_range.len()) };
+        #[cfg(unix)]
+        file.read_exact_at(buf.as_mut(), merged_range.start as u64)?;
+        #[cfg(windows)]
+        read_exact_at(file.clone(), buf.as_mut(), merged_range.start as u64)?;
+
+        let buf = buf.freeze();
+        for idx in covered {
+            let range = &ranges[idx];
+            buffers[idx] =
+                buf.slice((range.start - merged_range.start)..(range.end - merged_range.start));
+        }
+    }
+
+    Ok(buffers)
+}
+
 /// Object reader for local file system.
 #[derive(Debug)]
 pub struct LocalObjectReader {
@@ -352,6 +402,53 @@ impl Reader for LocalObjectReader {
         })
     }
 
+    /// Local files read a batch of ranges in one blocking task, which is much
+    /// cheaper than one task dispatch per range.
+    fn prefers_batched_ranges(&self) -> bool {
+        true
+    }
+
+    /// Reads multiple ranges in a single blocking task.
+    ///
+    /// Overlapping or adjacent ranges are merged first so a run of contiguous
+    /// reads costs a single `pread`; every requested range is then a zero-copy
+    /// slice of that read.
+    #[instrument(level = "debug", skip(self))]
+    fn get_ranges(
+        &self,
+        ranges: &[Range<usize>],
+    ) -> BoxFuture<'static, object_store::Result<Vec<Bytes>>> {
+        let file = self.file.clone();
+        let io_tracker = self.io_tracker.clone();
+        let path = self.path.clone();
+        // Shared so the blocking task can own the ranges without copying them.
+        let ranges: Arc<[Range<usize>]> = ranges.into();
+        let num_bytes = ranges.iter().map(|range| range.len() as u64).sum();
+
+        Box::pin(async move {
+            let metrics = io_tracker.begin_io("get");
+            let ranges_for_blocking = ranges.clone();
+            let result = join_local_io(tokio::task::spawn_blocking(move || {
+                read_ranges_at(&file, &ranges_for_blocking)
+            }))
+            .await;
+
+            metrics.record(&result, num_bytes);
+            if result.is_ok() {
+                for range in ranges.iter() {
+                    io_tracker.record_read(
+                        "get_ranges",
+                        path.clone(),
+                        range.len() as u64,
+                        Some(range.start as u64..range.end as u64),
+                    );
+                }
+            }
+
+            result
+        })
+    }
+
     /// Reads the entire file.
     #[instrument(level = "debug", skip(self))]
     fn get_all(&self) -> BoxFuture<'_, object_store::Result<Bytes>> {
@@ -449,5 +546,65 @@ impl Writer for tokio::fs::File {
         let size = self.seek(SeekFrom::Current(0)).await? as usize;
         tokio::io::AsyncWriteExt::shutdown(self).await?;
         Ok(WriteResult { size, e_tag: None })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lance_core::utils::tempfile::TempFile;
+
+    use super::*;
+
+    fn write_test_file(len: usize) -> (TempFile, Vec<u8>) {
+        let file = TempFile::default();
+        let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        std::fs::write(file.std_path(), &data).unwrap();
+        (file, data)
+    }
+
+    async fn open_reader(file: &TempFile, len: usize) -> Box<dyn Reader> {
+        LocalObjectReader::open_local_path(file.std_path(), 4096, Some(len))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_get_ranges_matches_get_range() {
+        // get_ranges must match per-range reads for arbitrary input:
+        // unordered, overlapping, adjacent and empty ranges.
+        let (file, data) = write_test_file(10_000);
+        let reader = open_reader(&file, data.len()).await;
+        assert!(reader.prefers_batched_ranges());
+
+        let ranges = vec![
+            9_000..9_100, // near the end
+            100..200,     // overlaps 200..300
+            200..300,     // adjacent to 100..200
+            500..500,     // empty
+            400..450,     // adjacent to 450..500
+            450..500,
+            3_000..3_100,
+            100..150, // duplicate overlap
+        ];
+        let batched = reader.get_ranges(&ranges).await.unwrap();
+        assert_eq!(batched.len(), ranges.len());
+        for (range, bytes) in ranges.iter().zip(batched.iter()) {
+            assert_eq!(bytes.as_ref(), &data[range.start..range.end]);
+            assert_eq!(bytes, &reader.get_range(range.clone()).await.unwrap());
+        }
+
+        // A single range and no ranges at all.
+        let single = reader.get_ranges(&[0..1_024]).await.unwrap();
+        assert_eq!(single[0].as_ref(), &data[0..1_024]);
+        assert!(reader.get_ranges(&[]).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_get_ranges_out_of_bounds() {
+        let (file, data) = write_test_file(1_000);
+        let reader = open_reader(&file, data.len()).await;
+
+        let result = reader.get_ranges(&[0..10, 995..1_005]).await;
+        assert!(result.is_err());
     }
 }
