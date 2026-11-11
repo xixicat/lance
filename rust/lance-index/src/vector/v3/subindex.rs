@@ -53,10 +53,12 @@ pub trait IvfSubIndex: Send + Sync + Debug + DeepSizeOf {
         false
     }
 
-    /// Replace an already packed disk image with one that also carries `codes`.
+    /// Pack the deferred disk image with the quantization `codes`.
     ///
-    /// `codes` are in build order, one record per node. The default leaves the
-    /// sub-index unchanged.
+    /// `codes` are in build order, one record per node. A disk build defers
+    /// its sector pack until this call, because the codes determine the record
+    /// length and therefore the page layout. The default leaves the sub-index
+    /// unchanged.
     fn with_disk_records(self, codes: Vec<Vec<u8>>) -> Result<Self>
     where
         Self: Sized,

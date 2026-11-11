@@ -52,6 +52,10 @@ struct VamanaCore {
     visited_generator_queue: Arc<ArrayQueue<VisitedGenerator>>,
     /// Present after a `storage=disk` build, before the bytes move into file buffers.
     packed: Option<Arc<DiskSectorImage>>,
+    /// Row ids in old id space, captured by a `storage=disk` build so the
+    /// sector pack can be deferred until the quantization codes arrive via
+    /// [`IvfSubIndex::with_disk_records`]. Absent once `packed` is set.
+    deferred_disk_pack: Option<Vec<u64>>,
     /// Present after load, when sectors live in index-file global buffers.
     placement: Option<DiskPlacement>,
     /// Evictable page cache for this graph, shared across its searches.
@@ -532,6 +536,11 @@ impl DeepSizeOf for VamanaCore {
                 .as_ref()
                 .map(|image| image.deep_size_of_children(context))
                 .unwrap_or(0)
+            + self
+                .deferred_disk_pack
+                .as_ref()
+                .map(|ids| ids.capacity() * std::mem::size_of::<u64>())
+                .unwrap_or(0)
         // Skipping the visited_generator_queue and the page cache, which is
         // bounded by PAGE_CACHE_BUDGET_BYTES.
     }
@@ -561,6 +570,7 @@ pub(crate) fn from_parts(
             deleted,
             visited_generator_queue: new_visited_queue(n),
             packed: None,
+            deferred_disk_pack: None,
             placement: None,
             node_cache: Mutex::new(disk::PageCache::new(disk::PAGE_CACHE_BUDGET_BYTES)),
         }),
@@ -580,6 +590,27 @@ fn with_packed(vamana: Vamana, image: DiskSectorImage) -> Vamana {
             deleted: inner.deleted.clone(),
             visited_generator_queue: inner.visited_generator_queue.clone(),
             packed: Some(Arc::new(image)),
+            deferred_disk_pack: None,
+            placement: None,
+            node_cache: Mutex::new(disk::PageCache::new(disk::PAGE_CACHE_BUDGET_BYTES)),
+        }),
+    }
+}
+
+fn with_deferred_disk_pack(vamana: Vamana, row_ids: Vec<u64>) -> Vamana {
+    let inner = vamana.inner.as_ref();
+    Vamana {
+        inner: Arc::new(VamanaCore {
+            params: inner.params.clone(),
+            graph: match &inner.graph {
+                VamanaGraph::Built(graph) => VamanaGraph::Built(graph.clone()),
+                VamanaGraph::Loaded(graph) => VamanaGraph::Loaded(graph.clone()),
+            },
+            entry_point: inner.entry_point,
+            deleted: inner.deleted.clone(),
+            visited_generator_queue: inner.visited_generator_queue.clone(),
+            packed: None,
+            deferred_disk_pack: Some(row_ids),
             placement: None,
             node_cache: Mutex::new(disk::PageCache::new(disk::PAGE_CACHE_BUDGET_BYTES)),
         }),
@@ -599,6 +630,7 @@ fn with_placement(vamana: Vamana, placement: DiskPlacement) -> Vamana {
             deleted: inner.deleted.clone(),
             visited_generator_queue: inner.visited_generator_queue.clone(),
             packed: inner.packed.clone(),
+            deferred_disk_pack: None,
             placement: Some(placement),
             node_cache: Mutex::new(disk::PageCache::new(disk::PAGE_CACHE_BUDGET_BYTES)),
         }),
@@ -672,7 +704,7 @@ pub(crate) fn build_vamana_linking(
     graph.entry_point = entry_point;
 
     if n == 1 {
-        return pack_if_disk(finish(params.clone(), graph, entry_point), &params, storage);
+        return defer_disk_pack(finish(params.clone(), graph, entry_point), &params, storage);
     }
 
     let mut order: Vec<NodeId> = (0..n as NodeId).collect();
@@ -710,7 +742,7 @@ pub(crate) fn build_vamana_linking(
         }
     }
 
-    pack_if_disk(finish(params.clone(), graph, entry_point), &params, storage)
+    defer_disk_pack(finish(params.clone(), graph, entry_point), &params, storage)
 }
 
 /// Search and prune `chunk` without publishing edges, then write out-edges and
@@ -806,7 +838,12 @@ fn propose_chunk<S: VectorStore>(
     proposals.into_iter().collect()
 }
 
-fn pack_if_disk(
+/// Capture the row-id mapping a `storage=disk` build needs for its sector pack.
+///
+/// The pack itself is deferred to [`IvfSubIndex::with_disk_records`]: codes
+/// change the record length and therefore the page layout, so packing before
+/// the codes are known would produce an image that is immediately discarded.
+fn defer_disk_pack(
     built: Vamana,
     params: &DiskannBuildParams,
     storage: &impl VectorStore,
@@ -821,15 +858,7 @@ fn pack_if_disk(
     };
     let n = builder.len();
     let row_ids: Vec<u64> = (0..n as NodeId).map(|id| storage.row_id(id)).collect();
-    let image = disk::pack_disk_graph(
-        &builder.neighbors,
-        built.entry_point(),
-        &[],
-        &row_ids,
-        params.max_degree(),
-        params.page_order,
-    )?;
-    Ok(with_packed(built, image))
+    Ok(with_deferred_disk_pack(built, row_ids))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1511,12 +1540,13 @@ impl IvfSubIndex for Vamana {
     }
 
     fn with_disk_records(self, codes: Vec<Vec<u8>>) -> Result<Self> {
-        let image = self.inner.packed.as_ref().ok_or_else(|| {
-            Error::internal(
-                "disk RQ records require a packed sector image from a disk build".to_string(),
-            )
-        })?;
-        let n = image.num_nodes as usize;
+        let inner = self.inner.as_ref();
+        let Some(row_ids) = inner.deferred_disk_pack.as_ref() else {
+            return Err(Error::internal(
+                "disk RQ records require a disk build that deferred its sector pack".to_string(),
+            ));
+        };
+        let n = row_ids.len();
         if n == 0 {
             return Ok(self);
         }
@@ -1526,37 +1556,20 @@ impl IvfSubIndex for Vamana {
                 codes.len()
             )));
         }
-        let VamanaGraph::Built(graph) = &self.inner.graph else {
+        let VamanaGraph::Built(graph) = &inner.graph else {
             return Err(Error::internal(
                 "disk RQ records can only be packed onto a freshly built graph".to_string(),
             ));
         };
-        let mut old_row_ids = vec![0u64; n];
-        for (new_id, &old_id) in image.new_to_old.iter().enumerate() {
-            let old_id = old_id as usize;
-            if old_id >= n {
-                return Err(Error::index(format!(
-                    "new_to_old id {old_id} is outside {n} nodes"
-                )));
-            }
-            old_row_ids[old_id] = image.row_ids[new_id];
-        }
-        let entry_old = *image
-            .new_to_old
-            .get(image.entry_point as usize)
-            .ok_or_else(|| {
-                Error::index(format!(
-                    "disk entry {} is outside the id map of {n} nodes",
-                    image.entry_point
-                ))
-            })?;
+        // The build captured `row_ids` in old id space; `entry_point` and the
+        // adjacency are in that same space, so this is the single pack.
         let packed = disk::pack_disk_graph(
             &graph.neighbors,
-            entry_old,
+            inner.entry_point,
             &codes,
-            &old_row_ids,
-            image.max_degree as usize,
-            self.inner.params.page_order,
+            row_ids,
+            inner.params.max_degree(),
+            inner.params.page_order,
         )?;
         Ok(with_packed(self, packed))
     }
@@ -2100,6 +2113,8 @@ mod tests {
 
     #[test]
     fn disk_build_preserves_row_ids_and_searches() {
+        use lance_core::Error;
+
         use crate::vector::diskann::DiskannStorageType;
 
         const N: usize = 40;
@@ -2110,14 +2125,48 @@ mod tests {
             .with_l_build(16)
             .with_storage(DiskannStorageType::Disk);
         let disk = Vamana::index_vectors(&store, disk_params.clone()).unwrap();
+        assert!(
+            disk.disk_sector_image().is_none(),
+            "the sector pack is deferred until the RQ codes arrive"
+        );
+        let codes: Vec<Vec<u8>> = (0..N)
+            .map(|id| (id as f32).to_le_bytes().to_vec())
+            .collect();
+        let disk = disk.with_disk_records(codes.clone()).unwrap();
         let image = disk
             .disk_sector_image()
-            .expect("disk build keeps a sector image");
+            .expect("with_disk_records packs the sector image");
         assert_eq!(image.num_nodes as usize, N);
+        assert_eq!(image.code_len as usize, 4);
         assert_eq!(image.bytes.len() % 4096, 0);
         for (new_id, old_id) in image.new_to_old.iter().enumerate() {
             assert_eq!(image.row_ids[new_id], store.row_id(*old_id));
         }
+        // The deferred pack must equal one direct pack over the same inputs:
+        // same adjacency, entry point, codes and row-id mapping.
+        let super::VamanaGraph::Built(built) = disk.graph() else {
+            panic!("disk build keeps its in-memory graph");
+        };
+        let row_ids: Vec<u64> = (0..N as u32).map(|id| store.row_id(id)).collect();
+        let expected = crate::vector::diskann::disk::pack_disk_graph(
+            &built.neighbors,
+            disk.entry_point(),
+            &codes,
+            &row_ids,
+            disk_params.max_degree(),
+            disk_params.page_order,
+        )
+        .unwrap();
+        assert_eq!(image.bytes, expected.bytes);
+        assert_eq!(image.new_to_old, expected.new_to_old);
+        assert_eq!(image.row_ids, expected.row_ids);
+        assert_eq!(image.entry_point, expected.entry_point);
+        // Codes only arrive once; a second pack has no deferred inputs left.
+        let err = disk
+            .clone()
+            .with_disk_records(vec![Vec::new(); N])
+            .unwrap_err();
+        assert!(matches!(err, Error::Internal { .. }), "{err}");
         let memory =
             Vamana::index_vectors(&store, disk_params.with_storage(DiskannStorageType::Memory))
                 .unwrap();
