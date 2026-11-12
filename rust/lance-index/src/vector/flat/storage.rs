@@ -11,13 +11,14 @@ use crate::vector::storage::{DistCalculator, VectorStore};
 use crate::vector::utils::do_prefetch;
 use arrow::array::AsArray;
 use arrow::compute::concat_batches;
-use arrow::datatypes::{Float16Type, Float64Type, UInt8Type};
+use arrow::datatypes::{Float64Type, UInt8Type};
 use arrow_array::ArrowPrimitiveType;
 use arrow_array::{
-    Array, ArrayRef, FixedSizeListArray, Float32Array, RecordBatch, UInt64Array,
-    types::{Float32Type, UInt64Type},
+    Array, ArrayRef, FixedSizeListArray, Float16Array, Float32Array, RecordBatch, UInt64Array,
+    types::{Float16Type, Float32Type, UInt64Type},
 };
 use arrow_schema::{DataType, SchemaRef};
+use half::f16;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, ROW_ID, Result};
 use lance_file::versions::v1::reader::FileReader as V1FileReader;
@@ -157,6 +158,75 @@ impl FlatFloatStorage {
 
     pub fn vector(&self, id: u32) -> ArrayRef {
         self.vectors.value(id as usize)
+    }
+
+    /// Copy the vectors into an f16 storage, preserving row ids and dimension.
+    ///
+    /// DiskANN graph construction only needs distances, and reading half the
+    /// bytes per candidate is the build's bottleneck. Returns `None` when the
+    /// vectors are not f32, or when a value falls outside the f16 range (the
+    /// caller should then build at full precision rather than introduce
+    /// infinities into the distances).
+    pub fn to_f16(&self) -> Result<Option<Self>> {
+        if self.vectors.value_type() != DataType::Float32 {
+            return Ok(None);
+        }
+        let dim = self.vectors.value_length();
+        if dim <= 0 {
+            return Ok(None);
+        }
+        let dim = dim as usize;
+        let source = self.vectors.values().as_primitive::<Float32Type>();
+        let mut values = Vec::with_capacity(self.vectors.len() * dim);
+        for &value in source.values().iter().take(self.vectors.len() * dim) {
+            if value.abs() > f16::MAX.to_f32() {
+                return Ok(None);
+            }
+            values.push(f16::from_f32(value));
+        }
+
+        let DataType::FixedSizeList(child_field, _) = self.vectors.data_type() else {
+            return Ok(None);
+        };
+        let item_field = Arc::new(arrow_schema::Field::new(
+            child_field.name(),
+            DataType::Float16,
+            child_field.is_nullable(),
+        ));
+        let vectors = Arc::new(FixedSizeListArray::new(
+            item_field.clone(),
+            dim as i32,
+            Arc::new(Float16Array::from(values)),
+            self.vectors.nulls().cloned(),
+        ));
+        let list_field = arrow_schema::Field::new(
+            FLAT_COLUMN,
+            DataType::FixedSizeList(item_field, dim as i32),
+            true,
+        );
+        let schema = Arc::new(arrow_schema::Schema::new_with_metadata(
+            vec![
+                arrow_schema::Field::new(ROW_ID, DataType::UInt64, true),
+                list_field,
+            ],
+            self.batch.schema_ref().metadata().clone(),
+        ));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                self.row_ids.clone() as ArrayRef,
+                vectors.clone() as ArrayRef,
+            ],
+        )?;
+        let norms = cosine_norms_cache(&vectors, self.distance_type);
+        Ok(Some(Self {
+            metadata: self.metadata.clone(),
+            batch,
+            distance_type: self.distance_type,
+            row_ids: self.row_ids.clone(),
+            vectors,
+            norms,
+        }))
     }
 }
 
@@ -712,6 +782,42 @@ mod tests {
         assert_eq!(distances.len(), 2);
         assert_eq!(distances[0], 0.0);
         assert!((distances[1] - 25.0).abs() < 1e-6);
+    }
+
+    fn f32_storage_for_conversion() -> FlatFloatStorage {
+        let values = Float32Array::from(vec![1.0, 2.0, 4.0, 6.0]);
+        let vectors = FixedSizeListArray::try_new_from_values(values, 2).unwrap();
+        FlatFloatStorage::try_from_batch(
+            make_flat_test_batch(vectors, 100),
+            &FlatMetadata { dim: 2 },
+            DistanceType::L2,
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn to_f16_preserves_row_ids_and_distances() {
+        let storage = f32_storage_for_conversion();
+        let half = storage.to_f16().unwrap().expect("f32 storage converts");
+        assert_eq!(half.len(), storage.len());
+        assert_eq!(half.row_id(0), 100);
+        assert_eq!(half.row_id(1), 101);
+
+        let full = storage.dist_calculator(storage.vector(0), 0.0).distance(1);
+        let narrowed = half.dist_calculator(half.vector(0), 0.0).distance(1);
+        assert!(
+            (narrowed - full).abs() < 1e-2,
+            "f16 distance {narrowed} vs f32 {full}"
+        );
+    }
+
+    #[test]
+    fn to_f16_returns_none_when_values_overflow() {
+        let values = Float32Array::from(vec![1.0, 1.0e5, 1.0, 1.0]);
+        let vectors = FixedSizeListArray::try_new_from_values(values, 2).unwrap();
+        let storage = FlatFloatStorage::new(vectors, DistanceType::L2);
+        assert!(storage.to_f16().unwrap().is_none());
     }
 
     fn make_flat_test_batch(vectors: FixedSizeListArray, first_row_id: u64) -> RecordBatch {

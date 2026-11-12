@@ -248,6 +248,9 @@ message DiskannParameters {
   // Absent or "": "identity" (keep build-time node ids).
   // "neighbor_first": greedy page fill from the entry point, then renumber.
   string page_order = 10;
+  // Precision of the in-memory vectors used while linking nodes: "f32" (default)
+  // or "f16". Build-only knob; the persisted graph format is unchanged.
+  string build_precision = 11;
 }
 
 // Hierarchical Navigable Small World (HNSW) parameters, used as an optional configuration for IVF indexes.

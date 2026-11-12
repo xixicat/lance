@@ -29,7 +29,9 @@ use lance::index::DatasetIndexExt;
 use lance::index::vector::VectorIndexParams;
 use lance_index::IndexType;
 use lance_index::vector::bq::{RQBuildParams, RQRotationType};
-use lance_index::vector::diskann::{DiskannBuildParams, DiskannPageOrder, DiskannStorageType};
+use lance_index::vector::diskann::{
+    DiskannBuildParams, DiskannBuildPrecision, DiskannPageOrder, DiskannStorageType,
+};
 use lance_index::vector::ivf::IvfBuildParams;
 use lance_linalg::distance::MetricType;
 use rand::SeedableRng;
@@ -48,6 +50,12 @@ enum Phase {
     Search,
     /// Build if missing, then search.
     All,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum BuildPrecision {
+    F32,
+    F16,
 }
 
 #[derive(Parser, Debug)]
@@ -78,6 +86,10 @@ struct Args {
 
     #[arg(long, default_value = "identity")]
     page_order: String,
+
+    /// Precision of the in-memory vectors used while linking the graph.
+    #[arg(long, value_enum, default_value = "f32")]
+    build_precision: BuildPrecision,
 
     #[arg(long, default_value_t = 100)]
     k: usize,
@@ -280,7 +292,11 @@ async fn build_index(dataset: &mut Dataset, args: &Args) {
         .with_r(args.graph_neighbors)
         .with_l_build(args.l_build)
         .with_storage(DiskannStorageType::Disk)
-        .with_page_order(DiskannPageOrder::parse(&args.page_order).expect("page order"));
+        .with_page_order(DiskannPageOrder::parse(&args.page_order).expect("page order"))
+        .with_build_precision(match args.build_precision {
+            BuildPrecision::F32 => DiskannBuildPrecision::F32,
+            BuildPrecision::F16 => DiskannBuildPrecision::F16,
+        });
     let params = VectorIndexParams::with_ivf_diskann_rq_params(
         MetricType::L2,
         IvfBuildParams::new(args.nlist),

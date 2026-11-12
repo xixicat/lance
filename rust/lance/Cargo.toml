@@ -140,7 +140,7 @@ reqwest = { workspace = true, features = ["rustls-tls"] }
 [features]
 default = ["aws", "azure", "gcp", "oss", "huggingface", "tencent", "tos", "goosefs", "geo"]
 backtrace = ["lance-core/backtrace"]
-fp16kernels = ["lance-linalg/fp16kernels"]
+fp16kernels = ["lance-linalg/fp16kernels", "lance-index/fp16kernels"]
 # Prevent dynamic linking of lzma, which comes from datafusion
 cli = ["dep:clap", "lzma-sys/static"]
 dynamodb = ["lance-table/dynamodb", "dep:aws-sdk-dynamodb"]

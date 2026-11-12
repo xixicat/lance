@@ -90,6 +90,7 @@ chrono.workspace = true
 uuid.workspace = true
 
 [features]
+fp16kernels = ["lance-linalg/fp16kernels"]
 geo = ["dep:lance-geo", "lance-geo/geo", "dep:geoarrow-array", "dep:geoarrow-schema", "dep:geo-types"]
 protoc = ["dep:protobuf-src"]
 jieba-rs = ["tokenizer-jieba"]

@@ -15,7 +15,10 @@ pub mod storage;
 pub use disk::{DiskPlacement, DiskSectorImage, SharedDiskImage};
 
 pub use builder::Vamana;
-pub use params::{DiskannBuildParams, DiskannPageOrder, DiskannQueryParams, DiskannStorageType};
+pub use params::{
+    DiskannBuildParams, DiskannBuildPrecision, DiskannPageOrder, DiskannQueryParams,
+    DiskannStorageType,
+};
 
 use arrow_schema::{DataType, Field};
 use std::sync::LazyLock;

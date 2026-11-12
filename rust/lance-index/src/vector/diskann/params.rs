@@ -42,6 +42,43 @@ impl DiskannPageOrder {
     }
 }
 
+/// Precision of the in-memory vectors used while linking nodes.
+///
+/// This only affects graph construction. The persisted graph, its codes, and
+/// the search path are unchanged, so a build may use a cheaper precision than
+/// the one queries are evaluated in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, DeepSizeOf, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DiskannBuildPrecision {
+    /// Full-precision f32 vectors. Exact build distances (default).
+    #[default]
+    F32,
+    /// f16 vectors. Distances carry ~1e-3 relative error, but every distance
+    /// evaluation reads half the bytes, which is the build's bottleneck.
+    /// Requires the `fp16kernels` feature; without it the build logs a warning
+    /// and falls back to f32, because the scalar f16 path is much slower.
+    F16,
+}
+
+impl DiskannBuildPrecision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::F32 => "f32",
+            Self::F16 => "f16",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "" | "f32" => Ok(Self::F32),
+            "f16" => Ok(Self::F16),
+            other => Err(Error::invalid_input(format!(
+                "unknown diskann build_precision {other:?}, expected \"f32\" or \"f16\""
+            ))),
+        }
+    }
+}
+
 /// Where the Vamana graph adjacency is stored during build and search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, DeepSizeOf)]
 pub enum DiskannStorageType {
@@ -76,6 +113,10 @@ pub struct DiskannBuildParams {
     /// Missing values deserialize as [`DiskannPageOrder::Identity`].
     #[serde(default)]
     pub page_order: DiskannPageOrder,
+    /// Precision of the in-memory vectors used while linking nodes.
+    /// Missing values deserialize as [`DiskannBuildPrecision::F32`].
+    #[serde(default)]
+    pub build_precision: DiskannBuildPrecision,
 }
 
 impl Default for DiskannBuildParams {
@@ -91,6 +132,7 @@ impl Default for DiskannBuildParams {
             prefetch_distance: Some(2),
             storage: DiskannStorageType::Memory,
             page_order: DiskannPageOrder::Identity,
+            build_precision: DiskannBuildPrecision::F32,
         }
     }
 }
@@ -111,6 +153,7 @@ impl From<&DiskannBuildParams> for crate::pb::DiskannParameters {
                 DiskannStorageType::Disk => "disk".to_string(),
             },
             page_order: params.page_order.as_str().to_string(),
+            build_precision: params.build_precision.as_str().to_string(),
         }
     }
 }
@@ -139,6 +182,7 @@ impl TryFrom<crate::pb::DiskannParameters> for DiskannBuildParams {
             prefetch_distance: proto.prefetch_distance.map(|d| d as usize),
             storage,
             page_order: DiskannPageOrder::parse(&proto.page_order)?,
+            build_precision: DiskannBuildPrecision::parse(&proto.build_precision)?,
         })
     }
 }
@@ -218,6 +262,12 @@ impl DiskannBuildParams {
     /// Select how disk sectors are filled. Ignored for memory layout.
     pub fn with_page_order(mut self, page_order: DiskannPageOrder) -> Self {
         self.page_order = page_order;
+        self
+    }
+
+    /// Select the precision of the in-memory vectors used while linking.
+    pub fn with_build_precision(mut self, build_precision: DiskannBuildPrecision) -> Self {
+        self.build_precision = build_precision;
         self
     }
 
@@ -317,7 +367,23 @@ mod tests {
         assert_eq!(p.prefetch_distance, Some(2));
         assert_eq!(p.storage, DiskannStorageType::Memory);
         assert_eq!(p.page_order, DiskannPageOrder::Identity);
+        assert_eq!(p.build_precision, DiskannBuildPrecision::F32);
         assert_eq!(p.max_degree(), 42); // ceil(32 * 1.3) = 42
+    }
+
+    #[test]
+    fn build_precision_proto_roundtrip() {
+        let params = DiskannBuildParams::default().with_build_precision(DiskannBuildPrecision::F16);
+        let proto = crate::pb::DiskannParameters::from(&params);
+        assert_eq!(proto.build_precision, "f16");
+        let restored = DiskannBuildParams::try_from(proto).unwrap();
+        assert_eq!(restored.build_precision, DiskannBuildPrecision::F16);
+    }
+
+    #[test]
+    fn build_precision_rejects_unknown_value() {
+        let err = DiskannBuildPrecision::parse("fp16").unwrap_err();
+        assert!(err.to_string().contains("build_precision"), "{err}");
     }
 
     #[test]

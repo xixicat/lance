@@ -9,9 +9,14 @@ use std::fmt::Debug;
 use std::sync::{Arc, Mutex};
 
 use arrow::array::AsArray;
-use arrow_array::{ArrayRef, Float32Array, RecordBatch, UInt64Array, types::Float32Type};
+use arrow_array::{
+    ArrayRef, Float16Array, Float32Array, RecordBatch, UInt64Array,
+    types::{Float16Type, Float32Type},
+};
+use arrow_schema::DataType;
 use bytes::Bytes;
 use crossbeam_queue::ArrayQueue;
+use half::f16;
 use itertools::Itertools;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
@@ -26,7 +31,9 @@ use tracing::instrument;
 
 use super::disk::{self, DiskPlacement, DiskSectorImage};
 use super::graph::{VamanaGraph, VamanaGraphBuilder};
-use super::params::{DiskannBuildParams, DiskannQueryParams, DiskannStorageType};
+use super::params::{
+    DiskannBuildParams, DiskannBuildPrecision, DiskannQueryParams, DiskannStorageType,
+};
 use super::prune::{PruneKind, PruneScratch, prune_kind, robust_prune};
 use super::search::{SearchScratch, vamana_search};
 use super::storage::{VamanaMetadata, decode_graph, encode_graph};
@@ -1017,26 +1024,48 @@ fn find_medoid(storage: &impl VectorStore) -> Result<NodeId> {
     };
 
     let first = flat.vector(0);
-    let Some(first_vals) = first.as_primitive_opt::<Float32Type>() else {
+    let dim = first.len();
+    if dim == 0 {
         return Ok(0);
-    };
-    let dim = first_vals.len();
+    }
+    let is_f16 = first.data_type() == &DataType::Float16;
+    if !is_f16 && first.data_type() != &DataType::Float32 {
+        return Ok(0);
+    }
     let mut sum = vec![0.0f64; dim];
     for id in 0..n as NodeId {
         let vec = flat.vector(id);
-        let Some(vals) = vec.as_primitive_opt::<Float32Type>() else {
-            return Ok(0);
-        };
-        if vals.len() != dim {
-            return Ok(0);
-        }
-        for (s, v) in sum.iter_mut().zip(vals.values()) {
-            *s += f64::from(*v);
+        if is_f16 {
+            let Some(vals) = vec.as_primitive_opt::<Float16Type>() else {
+                return Ok(0);
+            };
+            if vals.len() != dim {
+                return Ok(0);
+            }
+            for (s, v) in sum.iter_mut().zip(vals.values()) {
+                *s += v.to_f32() as f64;
+            }
+        } else {
+            let Some(vals) = vec.as_primitive_opt::<Float32Type>() else {
+                return Ok(0);
+            };
+            if vals.len() != dim {
+                return Ok(0);
+            }
+            for (s, v) in sum.iter_mut().zip(vals.values()) {
+                *s += f64::from(*v);
+            }
         }
     }
     let inv = 1.0 / n as f64;
     let mean: Vec<f32> = sum.iter().map(|s| (*s * inv) as f32).collect();
-    let query: ArrayRef = Arc::new(Float32Array::from(mean));
+    let query: ArrayRef = if is_f16 {
+        Arc::new(Float16Array::from_iter_values(
+            mean.iter().map(|v| f16::from_f32(*v)),
+        ))
+    } else {
+        Arc::new(Float32Array::from(mean))
+    };
     let dist_calc = storage.dist_calculator(query, 0.0);
     let mut best_id = 0;
     let mut best_dist = f32::MAX;
@@ -1650,6 +1679,19 @@ impl IvfSubIndex for Vamana {
     where
         Self: Sized,
     {
+        if params.build_precision == DiskannBuildPrecision::F16 {
+            if !cfg!(feature = "fp16kernels") {
+                tracing::warn!(
+                    "diskann build_precision=f16 needs the fp16kernels feature; \
+                     falling back to f32 vectors"
+                );
+            } else if let Some(flat) = storage.as_any().downcast_ref::<FlatFloatStorage>() {
+                let half = flat.to_f16()?;
+                if let Some(half) = half {
+                    return build_vamana(&half, params);
+                }
+            }
+        }
         build_vamana(storage, params)
     }
 
@@ -1703,11 +1745,13 @@ mod tests {
     use lance_linalg::distance::DistanceType;
     use lance_testing::datagen::generate_random_array;
 
-    use super::{Vamana, VamanaLinking, build_vamana, build_vamana_linking};
+    use super::{Vamana, VamanaLinking, build_vamana, build_vamana_linking, find_medoid};
     use crate::metrics::NoOpMetricsCollector;
     use crate::prefilter::NoFilter;
     use crate::vector::VECTOR_RESULT_SCHEMA;
-    use crate::vector::diskann::params::{DiskannBuildParams, DiskannQueryParams};
+    use crate::vector::diskann::params::{
+        DiskannBuildParams, DiskannBuildPrecision, DiskannQueryParams,
+    };
     use crate::vector::diskann::search::{SearchScratch, vamana_search};
     use crate::vector::flat::storage::FlatFloatStorage;
     use crate::vector::graph::VisitedGenerator;
@@ -1920,6 +1964,66 @@ mod tests {
         assert!(
             mean_recall >= 0.5,
             "mean recall {mean_recall} below 0.5 (k={K}, l_search={L_SEARCH}, nq={NQ})"
+        );
+    }
+
+    #[test]
+    fn medoid_is_found_on_f16_storage() {
+        const DIM: usize = 4;
+        // Three far-apart axis clusters; the medoid is a point near the origin.
+        let mut values = Vec::new();
+        for id in 0..30 {
+            let mut vector = vec![0.0f32; DIM];
+            vector[id % 3] = if id < 3 { 4.0 } else { 1.0 };
+            values.extend(vector);
+        }
+        let fsl = FixedSizeListArray::try_new_from_values(Float32Array::from(values), DIM as i32)
+            .unwrap();
+        let store = FlatFloatStorage::new(fsl, DistanceType::L2);
+        let half = store.to_f16().unwrap().expect("f32 storage converts");
+        assert_eq!(find_medoid(&store).unwrap(), find_medoid(&half).unwrap());
+    }
+
+    #[test]
+    fn f16_build_precision_matches_f32_recall() {
+        const N: usize = 256;
+        const DIM: usize = 16;
+        const NQ: usize = 20;
+        const K: usize = 10;
+        const L_SEARCH: usize = 64;
+        let (fsl, store) = l2_store(N, DIM);
+        let full = build_vamana(&store, DiskannBuildParams::default()).unwrap();
+        let narrow = Vamana::index_vectors(
+            &store,
+            DiskannBuildParams::default().with_build_precision(DiskannBuildPrecision::F16),
+        )
+        .unwrap();
+        assert_eq!(narrow.len(), full.len());
+
+        let mean_recall = |vamana: &Vamana| {
+            let mut recall_sum = 0.0f32;
+            for q in 0..NQ {
+                let query = fsl.value(q);
+                let truth: HashSet<u32> = brute_force_topk(&store, query.clone(), K)
+                    .into_iter()
+                    .collect();
+                let hits = search_ids(vamana, &store, query, L_SEARCH, K)
+                    .into_iter()
+                    .filter(|id| truth.contains(id))
+                    .count();
+                recall_sum += hits as f32 / K as f32;
+            }
+            recall_sum / NQ as f32
+        };
+        let full_recall = mean_recall(&full);
+        let narrow_recall = mean_recall(&narrow);
+        assert!(
+            narrow_recall + 0.05 >= full_recall,
+            "f16 recall {narrow_recall} vs f32 {full_recall}"
+        );
+        assert!(
+            narrow_recall >= 0.5,
+            "f16 mean recall {narrow_recall} below 0.5"
         );
     }
 
