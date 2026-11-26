@@ -1,0 +1,2158 @@
+# Lance 离线计算任务的 DPA 下沉分析
+
+> 文档版本：v1.0  
+> 分析对象：Lance Rust 核心（`rust/`）  
+> 适用场景：离线低并发任务、索引构建、写入/Compaction、维护类作业  
+> 硬件前提：DPA 无 FPU，最大并发受限
+
+---
+
+## 0. 结论摘要
+
+Lance 的离线任务主要集中在四类：
+
+1. **写入/Compaction 编码**：统计、字典、RLE、Bitpack、压缩；
+2. **标量索引构建**：按值全量排序、分组、Bitmap/BTree/ZoneMap/Bloom；
+3. **向量索引构建**：采样、kmeans 分配、PQ/SQ/BQ 量化、分区 shuffle；
+4. **维护类任务**：Compaction、索引合并、fragment reuse、mem_wal flush。
+
+在 DPA 并发 ≤ 4 的前提下，最适合下沉的是**大批次、整数/位/定点、规则数据流、少同步**的算子。按“任务占比优先、通用性次之”排序，Top 10 为：
+
+| 排名 | 算子 | 任务占比 | 通用性 |
+|---|---|---|---|
+| 1 | `RadixSortByKey` + `MergeSortedRuns` | ★5 | ★5 |
+| 2 | `Gather/Permute` | ★5 | ★5 |
+| 3 | `StatisticsScan` | ★5 | ★5 |
+| 4 | `HashAgg/GroupBy` | ★4.5 | ★5 |
+| 5 | `PrefixSum/Offsets` | ★4.5 | ★5 |
+| 6 | `DictionaryEncode` | ★4.5 | ★4.5 |
+| 7 | `CodecEncode`（RLE/Bitpack/Delta） | ★4.5 | ★4.5 |
+| 8 | `BitmapBuild/Combine` | ★4 | ★5 |
+| 9 | `VectorNearest`（ArgMin/LUT） | ★4 | ★4 |
+| 10 | `QuantizePack`（SQ/BQ/RQ） | ★4 | ★4 |
+
+**核心判断**：FP32 kmeans 训练、HNSW 图构建、FTS 分词、zstd 编码不适合 DPA；应保留在 ARM。DPA 负责“排序、搬运、统计、分组、前缀和、位图、量化、整数最近邻”等规则数据面。
+
+---
+
+## 1. 背景与约束
+
+### 1.1 DPA 的能力边界
+
+DPA 通过固定数据流和硬化算子卸载 CPU，典型能力包括：
+
+- DataMove：批量内存搬运；
+- Gather：非连续内存收集；
+- HashJoin / HashAgg：哈希连接与聚合；
+- 无 FPU：仅整数、位、定点、哈希类运算。
+
+### 1.2 并发 ≤ 4 的影响
+
+- 不适合大量细粒度、独立小任务；
+- 适合**长流水线、大批次、少 barrier** 的离线作业；
+- 建议用 4 个上下文承载：
+  - 4 个数据分片；或
+  - 4 个流水线阶段；或
+  - 4 路归并/分区。
+
+### 1.3 本文分析范围
+
+- 覆盖：写入编码、标量索引、向量索引、Compaction、索引合并、统计、mem_wal、cleanup；
+- 不覆盖：Python/Java 绑定、在线查询路径的完整分析（仅在与离线算子复用时提及）；
+- 任务占比为**代码路径覆盖与数据量级的定性估算**，非运行时 profile。
+
+---
+
+## 2. 评分口径
+
+### 2.1 任务占比
+
+| 星级 | 含义 |
+|---|---|
+| ★5 | 几乎所有写入/Compaction/标量索引构建都经过，O(N) 或 O(N log N) |
+| ★4 | 主要索引类型或主要写入路径使用，数据量大 |
+| ★3 | 特定索引类型或特定维护任务 |
+| ★2 | 小众索引或低频任务 |
+| ★1 | 边缘路径 |
+
+### 2.2 通用性
+
+| 星级 | 含义 |
+|---|---|
+| ★5 | 跨写入、查询、维护、多种索引复用 |
+| ★4 | 跨多种索引/多种作业复用 |
+| ★3 | 特定领域内复用 |
+| ★2 | 单一索引类型 |
+| ★1 | 单一功能 |
+
+### 2.3 排序规则
+
+1. 先按任务占比降序；
+2. 任务占比相同，按通用性降序；
+3. 仍相同，按实现复杂度升序（简单优先）。
+
+---
+
+## 3. Lance 离线任务全景与算子排序
+
+### 3.1 离线任务全景
+
+| 离线任务 | 主要源码 | 计算特征 |
+|---|---|---|
+| 数据写入/编码 | `lance-encoding/src/encoder.rs:147`、`compression.rs` | 统计、字典、RLE、Bitpack、压缩 |
+| Compaction / rewrite | `dataset/optimize.rs`、`optimize/remapping.rs` | 扫描、重编码、排序、地址重映射 |
+| 标量索引构建 | `lance/src/index/scalar.rs:126` | 全量按值排序 + 分组/位图/BTree/Zone/Bloom |
+| Bitmap 索引 | `scalar/bitmap.rs:1352`、`:1359` | 按值分组、位图构建、合并 |
+| BTree 索引 | `scalar/btree.rs`、`btree/flat.rs:57` | 排序、分页、页内有序 |
+| ZoneMap/Bloom | `scalar/zoned.rs:92`、`zonemap.rs:912`、`bloomfilter.rs:746` | 分块统计、min/max、hash 布隆 |
+| FTS 倒排 | `scalar/inverted/builder.rs:1355`、`encoding.rs:32` | 分词、posting 排序、PFOR/varint 编码 |
+| Ngram/FM/RTree | `ngram.rs:1139`、`fmindex.rs:389`、`rtree.rs:954` | 子串索引、后缀数组、空间分页 |
+| 向量 IVF/PQ | `vector/kmeans.rs:793`、`:1393`、`pq.rs:452`、`pq.rs:500` | 采样、kmeans、量化、分区 |
+| 向量 shuffle | `vector/ivf/shuffler.rs:635` | histogram、排序、gather、写分区 |
+| HNSW 构建 | `vector/hnsw/builder.rs:1364` | 图遍历、随机访问 |
+| 索引合并 | `vector/distributed/index_merger.rs:676` | 多 shard 排序/合并 |
+| 数据集统计 | `dataset/statistics.rs:37` | min/max/null/count 扫描 |
+| mem_wal flush | `dataset/mem_wal/memtable/flush.rs` | 排序、去重、合并 |
+| cleanup | `dataset/cleanup.rs` | 对象列表、集合差、IO 为主 |
+
+### 3.2 算子排序结果
+
+| 排名 | 算子 | 任务占比 | 通用性 | 类型 | 主要离线场景 |
+|---|---|---|---|---|---|
+| 1 | `RadixSortByKey` + `MergeSortedRuns` | ★5 | ★5 | 新增 | 标量索引全量排序、外部排序、shuffle、索引合并 |
+| 2 | `Gather/Permute` | ★5 | ★5 | 已有 Gather 扩展 | 排序后重排、shuffle、Compaction、采样、remap |
+| 3 | `StatisticsScan` | ★5 | ★5 | 新增 | 写入编码决策、ZoneMap、Bloom、数据集统计 |
+| 4 | `HashAgg/GroupBy` | ★4.5 | ★5 | 已有 HashAgg 扩展 | Bitmap 索引、LabelList、去重、mem_wal |
+| 5 | `PrefixSum/Offsets` | ★4.5 | ★5 | 新增 | 排序偏移、变长 offsets、分区偏移、chunk index |
+| 6 | `DictionaryEncode` | ★4.5 | ★4.5 | 新增 | 字符串/字典列写入、编码、索引构建 |
+| 7 | `CodecEncode`（RLE/Bitpack/Delta） | ★4.5 | ★4.5 | 新增 | 写入/Compaction、posting、排序 id 编码 |
+| 8 | `BitmapBuild/Combine` | ★4 | ★5 | 新增 | Bitmap 索引、删除向量、prefilter、索引合并 |
+| 9 | `VectorNearest`（ArgMin/LUT） | ★4 | ★4 | 新增 | IVF 分配、PQ 编码、量化检索 |
+| 10 | `QuantizePack`（SQ/BQ/RQ） | ★4 | ★4 | 新增 | SQ/BQ/PQ/RQ 索引构建 |
+| 11 | `PostingCodec`（PFOR/varint/delta） | ★3.5 | ★4 | 新增 | FTS posting 编解码 |
+| 12 | `HashJoin/Probe` | ★3.5 | ★4.5 | 已有 HashJoin 扩展 | merge insert、PK 去重、索引合并 |
+| 13 | `RowAddrRemap` | ★3.5 | ★3.5 | 新增 | Compaction、fragment reuse、稳定 row id |
+| 14 | `BloomBuild` | ★3 | ★4 | 新增 | Bloom 索引构建 |
+| 15 | `BBoxAgg/Sort` | ★2 | ★2.5 | 新增 | RTree/Geo 索引 |
+| 16 | `SuffixArrayBuild` | ★2 | ★2 | 新增 | FM-Index（子串检索） |
+| 17 | `Checksum/Integrity` | ★2 | ★3 | 新增 | 数据完整性、离线校验 |
+
+### 3.3 排序说明
+
+- **排序第一**：Lance 的标量索引构建默认对全量数据按值排序（`TrainingOrdering::Values`），并开启外部排序 spilling；BTree、Bitmap、ZoneMap、Bloom 均消费有序流，任务占比最高。
+- **Gather 第二**：排序、shuffle、Compaction、采样、索引 remap 都依赖按索引搬运，通用性最高。
+- **StatisticsScan 第三**：每次写入/Compaction 都要计算编码统计，ZoneMap/Bloom/数据集统计也复用。
+- **HashAgg、PrefixSum、Dictionary、Codec** 是排序/写入路径的直接下游，任务占比高。
+- **Bitmap、VectorNearest、Quantize** 分别覆盖位图类索引与向量索引，任务占比高但通用性略低。
+- 第 11–17 名为特定索引或低频维护路径，优先级较低。
+
+---
+
+## 4. Top 10 算子详细分析（含输入输出格式与伪码）
+
+### 4.0 通用数据模型
+
+以下所有算子共用统一描述符与数据布局。
+
+```text
+type Addr = u64
+type Len  = u64
+
+enum DType {
+    U8, U16, U32, U64,
+    I8, I16, I32, I64,
+    F32, F64,
+    BOOL,
+    BITMAP,     // 1 bit per row
+    OFFSET,     // u32/u64 offsets, N+1 entries
+    BYTES       // 变长字节流
+}
+
+struct BufferRef {
+    addr: Addr,          // 设备/共享内存地址
+    len_bytes: Len,
+    dtype: DType,
+    elem_count: Len,
+}
+
+struct Column {
+    name: String,
+    dtype: DType,
+    data: BufferRef,
+    validity: Option<BufferRef>,   // BITMAP, 1 bit/row
+    offsets: Option<BufferRef>,    // OFFSET, 仅变长列
+}
+
+struct Batch {
+    num_rows: u64,
+    columns: Vec<Column>,
+}
+
+enum Selection {
+    ALL,
+    BITMAP   { addr: Addr, row_base: u64 },
+    RANGES   { addr: Addr, count: u32 },
+    INDICES  { addr: Addr, dtype: DType }
+}
+
+struct OpDescriptor {
+    op: OpCode,
+    inputs: Vec<BufferRef>,
+    outputs: Vec<BufferRef>,
+    params: Params,
+    selection: Selection,
+    flags: u32,
+}
+```
+
+通用 flags：
+
+```text
+FLAG_SATURATE      0x0001  // 溢出饱和
+FLAG_INCLUSIVE     0x0002  // 前缀和包含当前元素
+FLAG_NULLS_FIRST   0x0004  // 排序 NULL 优先
+FLAG_STABLE        0x0008  // 稳定排序
+FLAG_LITTLE_ENDIAN 0x0010  // 小端布局
+FLAG_VALIDATE      0x0020  // 校验模式
+```
+
+所有算子要求：
+
+- 输入/输出 buffer 按 64B 对齐；
+- 变长列必须提供 `offsets`，且 `offsets[0] == 0`；
+- 输出容量不足时必须返回 `ERR_OUTPUT_TOO_SMALL`，不得截断；
+- 整数溢出按 flags 选择 wrap 或 saturate；
+- NULL 语义由 `validity` 位图决定。
+
+---
+
+### 4.1 RadixSortByKey + MergeSortedRuns
+
+#### 4.1.1 定义
+
+对固定宽度 key 做基数排序，并输出排序后的 key、原始行号置换（permutation）和分桶偏移；对多个已排序 run 做 k 路归并。用于标量索引全量排序、外部排序、向量 shuffle、索引合并。
+
+#### 4.1.2 输入输出
+
+```text
+Op: RadixSortByKey
+输入:
+  keys      : BufferRef   // U32/U64/I32/I64，长度 N
+  payload[] : Column[]    // 可选，随 key 一起重排
+  null_mask : Option<BufferRef> // BITMAP，可选
+参数:
+  key_bits       : u8     // 有效位宽，如 32/64
+  radix_bits     : u8     // 每趟基数位宽，默认 8
+  descending     : bool
+  nulls_first    : bool
+  stable         : bool   // 默认 true
+输出:
+  sorted_keys     : BufferRef   // 同 dtype，长度 N
+  permutation     : BufferRef   // U32，长度 N；permutation[i] = 原始行号
+  partition_offsets: BufferRef  // U32[2^radix_bits + 1]，最后一趟的桶边界
+  sorted_payload[]: Column[]    // 可选，与 permutation 对齐
+```
+
+```text
+Op: MergeSortedRuns
+输入:
+  runs[]    : { keys: BufferRef, payload: Column[], run_len: u64 }
+  run_count : u32
+参数:
+  key_dtype : DType
+  descending: bool
+  stable    : bool
+输出:
+  merged_keys : BufferRef    // 总长度 N
+  permutation : BufferRef    // U32[N]，记录来源 (run_id, row_id)
+  merged_payload[]: Column[]
+```
+
+#### 4.1.3 伪码
+
+```text
+function RadixSortByKey(keys, payload, key_bits, radix_bits, descending):
+    N = len(keys)
+    parent = array(0..N)                 // parent[i] = 原始行号
+    tmp_keys = alloc_like(keys, N)
+    tmp_parent = alloc(U32, N)
+
+    for shift in 0 .. key_bits step radix_bits:
+        buckets = 1 << radix_bits
+        hist = zeros(U32, buckets)
+
+        // pass 1: 直方图
+        for i in 0..N:
+            d = digit(keys[parent[i]], shift, radix_bits)
+            hist[d] += 1
+
+        // prefix sum -> 起始位置
+        pos = exclusive_scan(hist)
+
+        // pass 2: 稳定 scatter
+        for i in 0..N:
+            p = parent[i]
+            d = digit(keys[p], shift, radix_bits)
+            dst = pos[d] + local_rank(d)   // 稳定：按 i 顺序累加
+            tmp_keys[dst] = keys[p]
+            tmp_parent[dst] = p
+
+        swap(keys, tmp_keys)
+        swap(parent, tmp_parent)
+
+    if descending:
+        reverse(keys); reverse(parent)
+
+    // 输出 permutation 与最后桶边界
+    return (keys, parent, hist_prefix)
+
+
+function MergeSortedRuns(runs, key_dtype, descending):
+    // 两两归并级联，适合 4 并发
+    current = runs
+    while len(current) > 1:
+        next = []
+        for pair (a, b) in current:
+            next.push(merge_two(a, b, descending))
+        current = next
+    return current[0]
+
+
+function merge_two(a, b, descending):
+    out_keys = alloc(len(a)+len(b))
+    out_perm = alloc(U32, len(a)+len(b))
+    i = 0; j = 0; k = 0
+    while i < len(a) and j < len(b):
+        if compare(a.keys[i], b.keys[j], descending) <= 0:
+            out_keys[k] = a.keys[i]; out_perm[k] = (a.run_id, i); i++
+        else:
+            out_keys[k] = b.keys[j]; out_perm[k] = (b.run_id, j); j++
+        k++
+    copy_remaining(a, i, out_keys, out_perm, k)
+    copy_remaining(b, j, out_keys, out_perm, k)
+    return (out_keys, out_perm)
+```
+
+#### 4.1.4 源码依据
+
+- 标量索引按值排序：`rust/lance/src/index/scalar.rs:144`（`TrainingOrdering::Values` → `scan.order_by`）；
+- 外部排序 spilling：`rust/lance/src/index/scalar.rs:168`；
+- 向量 shuffle 排序：`rust/lance-index/src/vector/v3/shuffler.rs:428`；
+- IVF 分区排序：`rust/lance-index/src/vector/ivf/shuffler.rs:635`。
+
+#### 4.1.5 DPA 实现要点
+
+- `radix_bits=8` 时，每趟只有 256 个桶，直方图可常驻 SRAM；
+- 4 个上下文可分别处理 4 个 key 片段，或各跑一个 sorted run；
+- 稳定性要求：scatter 必须按输入顺序累加 local rank；可用“前缀和 + 原子/局部计数”实现；
+- 变长字符串 key 不建议第一版支持。
+
+#### 4.1.6 复杂度与风险
+
+- 时间：O(passes × N)，passes = ceil(key_bits / radix_bits)；
+- 空间：2N key + 2N permutation；
+- 风险：多上下文共享全局 offsets 时需要一次 barrier；建议两阶段（本地直方图 → 合并 → scatter）。
+
+#### 4.1.7 使用场景
+
+- **标量索引构建**：BTree、Bitmap、ZoneMap、Bloom 都要求输入按值有序，`scan_training_data` 通过 `order_by` 触发全量排序；这是本算子最大的离线使用方。
+- **外部排序**：数据量超过内存时，先分块排序，再用 `MergeSortedRuns` 归并；对应 Lance 的 spilling 排序。
+- **向量 IVF/PQ shuffle**：按 `partition_id` 排序后再 gather，替代 `sort_to_indices + take`。
+- **索引 shard 合并**：多个有序 shard 按 key 归并。
+- **Compaction 重排**：按 row id/主键排序后重写数据文件。
+
+#### 4.1.8 调用方式与示例代码
+
+推荐调用顺序：`注册输入 buffer → 构造描述符 → submit → 读取 permutation/offsets → 交给 Gather`。
+
+```rust
+use dpa::{DpaContext, OpDescriptor, BufferRef, DType};
+
+// 1. 从 Lance scan 拿到一个按列组织的 batch
+let batch = scanner.next_batch().await?;
+let keys = batch.column_by_name("value").unwrap();
+let row_ids = batch.column_by_name("_rowid").unwrap();
+
+// 2. 把 Arrow buffer 注册到 DPA 共享内存（零拷贝或一次性 DMA）
+let keys_ref = dpa.register(keys.data(), DType::U64, keys.len())?;
+let row_ids_ref = dpa.register(row_ids.data(), DType::U64, row_ids.len())?;
+let perm_out = dpa.alloc(keys.len() * 4, DType::U32)?;
+let sorted_keys_out = dpa.alloc(keys.len() * 8, DType::U64)?;
+
+// 3. 单块基数排序
+let sort_desc = OpDescriptor::radix_sort(keys_ref, /*key_bits=*/64, /*radix_bits=*/8)
+    .stable(true)
+    .nulls_first(false)
+    .output(sorted_keys_out)
+    .output(perm_out);
+let sorted = ctx0.submit(sort_desc)?;
+
+// 4. 外部排序：每个分块排好后，用 4 个上下文做 4 路归并
+let merged = ctx0.submit(
+    OpDescriptor::merge_sorted_runs(&sorted.run_refs, /*descending=*/false)
+        .stable(true)
+)?;
+
+// 5. 用 permutation 重排其它列，供后续索引构建使用
+let reordered = ctx1.submit(
+    OpDescriptor::gather(merged.permutation, &[keys_ref, row_ids_ref])
+        .output_layout(PACKED)
+)?;
+
+// 6. 将有序流交给 Bitmap/BTree 索引构建器
+build_btree_from_sorted(reordered).await?;
+```
+
+外部排序的典型编排：
+
+```rust
+// CPU 侧切分块；4 个 DPA 上下文各排一个 run
+let runs: Vec<_> = chunks
+    .into_par_iter()
+    .enumerate()
+    .map(|(i, chunk)| ctx[i % 4].submit(OpDescriptor::radix_sort(chunk, 64, 8)))
+    .collect::<Result<Vec<_>>>()?;
+
+// 两两归并，log2(R) 轮
+let mut current = runs;
+while current.len() > 1 {
+    current = current
+        .chunks(2)
+        .map(|pair| ctx0.submit(OpDescriptor::merge_sorted_runs(pair, false)))
+        .collect::<Result<Vec<_>>>()?;
+}
+```
+
+---
+
+### 4.2 Gather/Permute
+
+#### 4.2.1 定义
+
+按索引或位图选择行，对多列做非连续收集。用于排序后重排、shuffle、Compaction、采样、索引 remap。是现有 DPA Gather 的扩展：支持多列、变长、bitmap 输入。
+
+#### 4.2.2 输入输出
+
+```text
+Op: GatherPermute
+输入:
+  selection : Selection
+    - INDICES { addr, dtype=U32/U64 }    // 显式行号
+    - BITMAP  { addr, row_base }         // 位图选择
+    - RANGES  { addr, count }            // start/len 对
+  columns[] : Column[]                   // 支持定宽/变长/validity
+参数:
+  num_selected : u64                     // 已知时填写；未知填 0
+  output_layout: PACKED | PER_COLUMN
+输出:
+  out_columns[] : Column[]
+  out_num_rows  : u64
+  out_row_map   : Option<BufferRef>      // U32，输出行到输入行的映射
+```
+
+变长列布局：
+
+```text
+Column {
+  data: BYTES,
+  offsets: OFFSET (U32/U64, N+1),
+  validity: BITMAP (optional)
+}
+```
+
+#### 4.2.3 伪码
+
+```text
+function GatherPermute(selection, columns, num_selected):
+    indices = materialize_selection(selection)   // U32[N]
+    N = len(indices)
+
+    for col in columns:
+        if col.is_fixed_width():
+            for i in 0..N:
+                src = indices[i]
+                out[col][i] = in[col][src]
+                if col.validity != null:
+                    out.validity[i] = in.validity[src]
+        else:
+            // 变长列：先算输出 offsets，再拷贝字节
+            out_offsets[0] = 0
+            for i in 0..N:
+                src = indices[i]
+                out_offsets[i+1] = out_offsets[i] + (in_offsets[src+1] - in_offsets[src])
+            for i in 0..N:
+                src = indices[i]
+                copy_bytes(out_data + out_offsets[i],
+                           in_data + in_offsets[src],
+                           in_offsets[src+1] - in_offsets[src])
+    return out
+
+
+function materialize_selection(selection):
+    switch selection.kind:
+        case INDICES: return selection.addr
+        case BITMAP:
+            out = []
+            for word_idx, word in enumerate(bitmap_words):
+                for bit in bits_set(word):
+                    out.push(word_idx * 64 + bit + row_base)
+            return out
+        case RANGES:
+            out = []
+            for (start, len) in ranges:
+                for i in 0..len: out.push(start + i)
+            return out
+```
+
+#### 4.2.4 源码依据
+
+- `TakeExec`：`rust/lance/src/io/exec/take.rs:425`；
+- `batch.take(&indices)`：`vector/ivf/shuffler.rs`、`ivf/transform.rs`；
+- `RowAddrMask`：`rust/lance-select/src/mask.rs:40`、`:297`；
+- `bitmap_to_ranges` / `ranges_to_bitmap`：`mask.rs:974`、`:983`。
+
+#### 4.2.5 DPA 实现要点
+
+- 定宽路径可直接做 DMA + 地址计算；
+- 变长路径需要两遍：先算 offsets，再拷贝；
+- bitmap 输入建议先 expand 为 indices，或直接支持 bitmap 驱动的收集；
+- 多列共享同一 selection，避免重复解析。
+
+#### 4.2.6 复杂度与风险
+
+- 时间：O(N + total_bytes)；
+- 风险：非对齐/跨页访问；变长列输出容量需预判；bitmap 稀疏时 expand 成本可能高。
+
+#### 4.2.7 使用场景
+
+- **排序后重排**：`RadixSortByKey` 产出 permutation 后，用本算子一次性重排所有列。
+- **向量 shuffle**：按分区排序后，把向量列、row id、辅助列搬到分区 buffer。
+- **Compaction/rewrite**：按新 row id 顺序重排数据块。
+- **采样**：按采样索引收集训练数据。
+- **索引 remap**：按旧地址到新地址的映射收集行。
+- **过滤后物化**：bitmap 选择命中行，直接输出紧凑列块。
+
+#### 4.2.8 调用方式与示例代码
+
+```rust
+use dpa::{DpaContext, OpDescriptor, Selection, DType};
+
+// 场景 A：按索引重排多列（排序/采样的下游）
+let perm = sorted.permutation;
+let out_cols = ctx1.submit(
+    OpDescriptor::gather(perm, &[
+        batch.column("vector"),
+        batch.column("row_id"),
+        batch.column("label"),
+    ])
+    .num_selected(batch.num_rows())
+    .output_layout(PACKED)
+)?;
+
+// 场景 B：按位图选择，直接输出紧凑列块
+let bitmap = prefilter_result.bitmap; // BITMAP buffer
+let out = ctx1.submit(
+    OpDescriptor::gather_many(&[
+        batch.column("vector"),
+        batch.column("row_id"),
+    ])
+    .selection(Selection::Bitmap { addr: bitmap.addr, row_base: 0 })
+    .output_layout(PACKED)
+)?;
+
+// 场景 C：变长列（字符串/列表）
+let out_str = ctx1.submit(
+    OpDescriptor::gather(perm, &[batch.column("document")])
+        .with_offsets()      // 输出 offsets
+        .with_validity()     // 透传 validity
+)?;
+```
+
+与 shuffle 组合：
+
+```rust
+// 1) 先按 partition_id 排序
+let sorted = ctx0.submit(OpDescriptor::radix_sort(part_ids, 32, 8))?;
+
+// 2) 用 permutation 把整行搬到分区顺序
+let partitioned = ctx1.submit(
+    OpDescriptor::gather(sorted.permutation, &batch.columns())
+)?;
+
+// 3) 按 partition_offsets 切分并写盘
+for (part_id, range) in sorted.partition_offsets.windows(2).enumerate() {
+    writer.write_partition(part_id, partitioned.slice(range[0]..range[1])).await?;
+}
+```
+
+---
+
+### 4.3 StatisticsScan
+
+#### 4.3.1 定义
+
+单遍扫描列数据，计算编码/索引所需的统计量：count、null_count、min/max、sum、run_count、bit_width、max_length、data_size、基数（HyperLogLog）。
+
+#### 4.3.2 输入输出
+
+```text
+Op: StatisticsScan
+输入:
+  column    : Column           // 定宽/变长均可
+  row_range : { start, count } // 可选
+参数:
+  stats_mask : u32             // 位掩码，选择要计算的统计
+  zone_rows  : u64             // >0 时按 zone 输出
+  hll_precision : u8           // 默认 14
+输出:
+  stats[]   : StatsOut[]       // 若 zone_rows>0，每个 zone 一项；否则全局一项
+  zone_bounds[] : ZoneBound[]  // optional
+```
+
+```text
+struct StatsOut {
+    count        : u64,
+    null_count   : u64,
+    min          : Value,       // 与列 dtype 一致
+    max          : Value,
+    sum_i64      : i64,         // 可选，仅整数
+    run_count    : u64,
+    bit_width    : u8,          // OR 后最高有效位
+    max_length   : u64,         // 变长列
+    data_size    : u64,
+    hll          : [u8; 2^hll_precision], // 可选
+}
+
+struct ZoneBound {
+    fragment_id : u64,
+    start       : u64,
+    length      : u64,
+}
+```
+
+统计位掩码：
+
+```text
+STAT_COUNT       0x0001
+STAT_NULL        0x0002
+STAT_MINMAX      0x0004
+STAT_SUM         0x0008
+STAT_RUN         0x0010
+STAT_BITWIDTH    0x0020
+STAT_MAXLEN      0x0040
+STAT_DATASIZE    0x0080
+STAT_CARDINALITY 0x0100
+```
+
+#### 4.3.3 伪码
+
+```text
+function StatisticsScan(column, stats_mask, zone_rows):
+    zones = []
+    current = new_stats()
+    rows_in_zone = 0
+
+    for i in 0..column.num_rows:
+        if stats_mask.has(STAT_COUNT): current.count++
+        if column.validity == null or column.validity[i]:
+            v = column.value(i)
+            if stats_mask.has(STAT_MINMAX):
+                current.min = min(current.min, v)
+                current.max = max(current.max, v)
+            if stats_mask.has(STAT_SUM) and is_integer(v):
+                current.sum_i64 += v
+            if stats_mask.has(STAT_BITWIDTH) and is_integer(v):
+                current.bit_width = max(current.bit_width, bits_needed(v))
+            if stats_mask.has(STAT_RUN):
+                if i > 0 and v != prev_v: current.run_count++
+                prev_v = v
+            if stats_mask.has(STAT_CARDINALITY):
+                h = hash64(v, seed=0)
+                idx = h >> (64 - hll_precision)
+                current.hll[idx] = max(current.hll[idx], leading_zeros(h) + 1)
+            if column.is_variable() and stats_mask.has(STAT_MAXLEN):
+                current.max_length = max(current.max_length, column.len(i))
+                current.data_size += column.len(i)
+        else:
+            if stats_mask.has(STAT_NULL): current.null_count++
+
+        rows_in_zone++
+        if zone_rows > 0 and rows_in_zone == zone_rows:
+            zones.push(finish(current))
+            current = new_stats()
+            rows_in_zone = 0
+
+    if rows_in_zone > 0 or zone_rows == 0:
+        zones.push(finish(current))
+    return zones
+```
+
+#### 4.3.4 源码依据
+
+- `Stat` 枚举：`rust/lance-encoding/src/statistics.rs:18`；
+- `ComputeStat`：`statistics.rs:48`；
+- 编码选择消费统计：`compression.rs:184`（RunCount）、`:383`（BitWidth）、`:657`（DataSize/MaxLength）；
+- ZoneMap 训练：`scalar/zoned.rs:92`、`zonemap.rs:912`；
+- 数据集统计：`dataset/statistics.rs:37`。
+
+#### 4.3.5 DPA 实现要点
+
+- 定宽整数/日期/Decimal 全部可下沉；
+- `min/max` 对浮点需处理 NaN/-0.0，建议浮点列保留 CPU；
+- `run_count` 依赖相邻比较，可按块并行后合并边界；
+- HLL 的 hash 与 leading-zero 是纯整数，适合 DPA；
+- `BytePositionEntropy` 含 log2，建议暂不支持或定点近似。
+
+#### 4.3.6 复杂度与风险
+
+- 时间：O(N)；
+- 风险：变长列的 `data_size/max_length` 需要 offsets；浮点统计语义复杂。
+
+#### 4.3.7 使用场景
+
+- **写入/Compaction 编码决策**：Lance 根据 `RunCount`、`BitWidth`、`DataSize`、`MaxLength` 选择 RLE/Bitpack/字典/压缩策略。
+- **ZoneMap 构建**：按 zone 计算 min/max/null_count/nan_count。
+- **Bloom/Bitmap 索引构建**：分块统计、基数估计、空值集合。
+- **数据集统计**：`DatasetStatistics` 扫描列并汇总 min/max/null/count。
+- **编码质量分析**：离线计算 byte-position entropy、run count，用于选择编码。
+
+#### 4.3.8 调用方式与示例代码
+
+```rust
+use dpa::{DpaContext, OpDescriptor, StatMask, DType};
+
+// 场景 A：写入前计算列统计，驱动编码选择
+let stats_desc = OpDescriptor::statistics(
+    dpa.register(column.data(), dtype, column.len())?,
+    StatMask::MINMAX | StatMask::NULL | StatMask::RUN | StatMask::BITWIDTH,
+);
+let stats = ctx0.submit(stats_desc)?;
+
+// 根据统计选择编码
+let encoder = if stats.run_count * 3 < num_rows {
+    Encoder::Rle
+} else if stats.bit_width < 16 {
+    Encoder::Bitpack(stats.bit_width)
+} else {
+    Encoder::Plain
+};
+encoder.encode(column).await?;
+
+// 场景 B：按 zone 计算统计，构建 ZoneMap
+let zone_stats = ctx1.submit(
+    OpDescriptor::statistics(column_ref, StatMask::MINMAX | StatMask::NULL)
+        .zone_rows(8192)                 // 每 8192 行一个 zone
+        .with_zone_bounds(ROW_ADDR_COL)  // 输出 fragment_id/start/length
+)?;
+zonemap_builder.extend(zone_stats)?;
+
+// 场景 C：估算基数（HLL），决定是否使用字典编码
+let stats = ctx2.submit(
+    OpDescriptor::statistics(string_col_ref, StatMask::CARDINALITY)
+        .hll_precision(14)
+)?;
+if stats.estimated_cardinality() < 4096 {
+    use_dictionary_encoding();
+}
+```
+
+与编码流水线组合：
+
+```rust
+// 统计 → 选择编码 → 编码，三步都可在同一批数据上流水
+let stats = ctx0.submit(OpDescriptor::statistics(col_ref, StatMask::ALL_INT))?;
+let codec = choose_codec(&stats);          // CPU 侧决策
+let encoded = ctx1.submit(codec.build_desc(col_ref))?;
+```
+
+---
+
+### 4.4 HashAgg/GroupBy
+
+#### 4.4.1 定义
+
+按键分组并聚合。用于 Bitmap 索引构建（每组一个位图）、LabelList、去重、mem_wal、通用 GROUP BY。
+
+#### 4.4.2 输入输出
+
+```text
+Op: HashAgg
+输入:
+  keys       : Column        // 定宽：U32/U64/I32/I64/日期/Decimal
+  values     : Column[]      // 可选，聚合输入
+  row_ids    : Option<Column> // BITMAP_UNION 时使用
+参数:
+  agg_spec[] : AggSpec[]     // 每个 value 列的聚合方式
+  key_is_sorted : bool       // 输入是否已按 key 排序
+  emit_bitmap   : bool       // 每组输出位图
+输出:
+  unique_keys   : BufferRef       // 同 key dtype，长度 G
+  group_offsets : BufferRef       // U32[G+1]
+  agg_values[]  : BufferRef[]     // 每个聚合一项
+  bitmap_bytes  : Option<BufferRef> // 所有组的位图拼接
+  bitmap_offsets: Option<BufferRef> // U32[G+1]
+  group_count   : u64
+```
+
+```text
+enum AggSpec {
+    COUNT,
+    SUM_I64,
+    MIN,
+    MAX,
+    BITMAP_UNION
+}
+```
+
+输出聚合值布局：
+
+- COUNT：U64[G]
+- SUM_I64：I64[G]
+- MIN/MAX：与输入 dtype 一致
+- BITMAP_UNION：`bitmap_bytes` + `bitmap_offsets`
+
+#### 4.4.3 伪码
+
+```text
+function HashAgg(keys, values, row_ids, agg_spec, emit_bitmap):
+    // 阶段 1：本地哈希聚合（每个 DPA 上下文一份）
+    table = OpenAddressingTable(capacity = next_pow2(2 * estimate_groups))
+    local_groups = []
+
+    for i in 0..len(keys):
+        k = keys[i]
+        slot = hash(k) & (table.capacity - 1)
+        while table[slot].occupied and table[slot].key != k:
+            slot = (slot + 1) & (table.capacity - 1)
+
+        if not table[slot].occupied:
+            table[slot].occupied = true
+            table[slot].key = k
+            table[slot].group_idx = len(local_groups)
+            local_groups.push(new_group(k))
+            init_aggregates(local_groups.last(), agg_spec)
+
+        g = local_groups[table[slot].group_idx]
+        for each (value_col, spec):
+            switch spec:
+                case COUNT:        g.count++
+                case SUM_I64:      g.sum += value_col[i]
+                case MIN:          g.min = min(g.min, value_col[i])
+                case MAX:          g.max = max(g.max, value_col[i])
+                case BITMAP_UNION: g.bitmap.insert(row_ids[i])
+
+    // 阶段 2：合并上下文（CPU 或 DPA）
+    merged = merge_local_tables(local_groups)
+
+    // 阶段 3：按键排序，保证确定性
+    sort(merged, by key)
+
+    // 阶段 4：输出
+    unique_keys = merged.keys
+    group_offsets = exclusive_scan(merged.counts)
+    for each group g:
+        emit agg_values[g]
+        if emit_bitmap:
+            bitmap_offsets[g+1] = bitmap_offsets[g] + serialize(g.bitmap, bitmap_bytes + bitmap_offsets[g])
+    return outputs
+```
+
+#### 4.4.4 源码依据
+
+- Bitmap 索引分组：`rust/lance-index/src/scalar/bitmap.rs:1352`、`:1359`；
+- 分组状态 `HashMap<ScalarValue, RowAddrTreeMap>`：`bitmap.rs:505`、`:1241`；
+- LabelList 构建：`scalar/label_list.rs:702`；
+- mem_wal 去重与索引合并：`dataset/mem_wal`、`vector/distributed/index_merger.rs:676`。
+
+#### 4.4.5 DPA 实现要点
+
+- 4 并发下强烈建议**本地哈希表 + CPU 合并**，避免跨上下文原子竞争；
+- key 仅支持定宽；字符串 key 先哈希成 u64，再由 CPU 处理碰撞；
+- `BITMAP_UNION` 需要位图 arena 或固定容量 bitmap；
+- 输出前排序，保证多次运行结果一致。
+
+#### 4.4.6 复杂度与风险
+
+- 时间：O(N + G log G)；
+- 空间：哈希表 + 聚合状态 + 位图；
+- 风险：哈希冲突、位图内存增长、确定性排序开销。
+
+#### 4.4.7 使用场景
+
+- **Bitmap 索引构建**：按值分组，每组生成一个 `RowAddrTreeMap`；这是本算子最典型的离线调用。
+- **LabelList/多值索引**：按 label 分组，收集行地址列表。
+- **mem_wal 去重**：按主键分组，保留最新版本。
+- **索引 shard 合并**：按 key 合并多个 shard 的 bitmap/计数。
+- **写入去重/分区统计**：按 partition key 聚合计数。
+- **通用离线 GROUP BY**：对 Lance 数据做离线聚合/统计。
+
+#### 4.4.8 调用方式与示例代码
+
+```rust
+use dpa::{DpaContext, OpDescriptor, AggSpec, DType};
+
+// 场景 A：Bitmap 索引构建
+let keys = dpa.register(batch.column("value").data(), dtype, batch.num_rows())?;
+let row_ids = dpa.register(batch.column("_rowaddr").data(), DType::U64, batch.num_rows())?;
+
+let desc = OpDescriptor::hash_agg(keys, &[row_ids])
+    .agg(AggSpec::BITMAP_UNION)
+    .emit_bitmap(true)
+    .key_is_sorted(false);
+let groups = ctx0.submit(desc)?;
+
+// groups.unique_keys / groups.group_offsets / groups.bitmap_offsets / groups.bitmap_bytes
+bitmap_index_builder.add_groups(
+    groups.unique_keys,
+    groups.group_offsets,
+    groups.bitmap_offsets,
+    groups.bitmap_bytes,
+)?;
+
+// 场景 B：多聚合（COUNT + MIN + MAX）
+let desc = OpDescriptor::hash_agg(keys, &[value_col])
+    .agg(AggSpec::COUNT)
+    .agg(AggSpec::MIN)
+    .agg(AggSpec::MAX);
+let result = ctx0.submit(desc)?;
+
+// 场景 C：4 上下文本地聚合 + CPU 合并
+let local: Vec<_> = chunks
+    .into_par_iter()
+    .enumerate()
+    .map(|(i, chunk)| ctx[i % 4].submit(OpDescriptor::hash_agg(chunk.keys, chunk.values)
+        .agg(AggSpec::COUNT)))
+    .collect::<Result<Vec<_>>>()?;
+let merged = cpu_merge_groups(local)?;   // 按 key 合并，保证确定性
+```
+
+与 Bitmap 索引写盘组合：
+
+```rust
+// 1) 分组并生成每组位图
+let groups = ctx0.submit(OpDescriptor::hash_agg(keys, &[row_ids])
+    .agg(AggSpec::BITMAP_UNION)
+    .emit_bitmap(true))?;
+
+// 2) 按 key 排序后写入 index file
+for g in 0..groups.group_count {
+    let key = groups.unique_keys[g];
+    let bitmap = groups.bitmap_slice(g);
+    writer.write_entry(key, bitmap).await?;
+}
+```
+
+---
+
+### 4.5 PrefixSum/Offsets
+
+#### 4.5.1 定义
+
+将长度/增量数组转换为前缀和或 offsets。用于排序桶偏移、变长列 offsets、分区偏移、chunk index、posting skip。
+
+#### 4.5.2 输入输出
+
+```text
+Op: PrefixSum
+输入:
+  deltas : BufferRef   // U32/U64/I32/I64，长度 N
+参数:
+  inclusive : bool     // true: out[i] = sum(0..i)；false: out[i] = sum(0..i-1)
+  output_dtype : DType // 默认同输入，可提升位宽
+  add_total : bool     // 是否输出末尾总数
+输出:
+  offsets : BufferRef  // 长度 N（inclusive=true）或 N+1（inclusive=false）
+  total   : u64        // 总和
+```
+
+#### 4.5.3 伪码
+
+```text
+function PrefixSum(deltas, inclusive, output_dtype):
+    N = len(deltas)
+
+    // 两阶段并行 scan，适配 4 个上下文
+    // 阶段 1：每个 block 计算本地和
+    num_blocks = ceil(N / BLOCK)
+    block_sums = array(num_blocks)
+
+    parallel for b in 0..num_blocks:
+        s = 0
+        for i in block_range(b):
+            s += deltas[i]
+        block_sums[b] = s
+
+    // 阶段 2：block 前缀和（串行或并行 scan）
+    block_prefix = exclusive_scan(block_sums)
+
+    // 阶段 3：块内前缀和
+    parallel for b in 0..num_blocks:
+        acc = block_prefix[b]
+        for i in block_range(b):
+            offsets[i] = inclusive ? (acc + deltas[i]) : acc
+            acc += deltas[i]
+
+    total = block_prefix[num_blocks-1] + block_sums[num_blocks-1]
+    return (offsets, total)
+```
+
+#### 4.5.4 源码依据
+
+- `PrefixSums::from_deltas`：`rust/lance-encoding/src/encodings/logical/primitive/chunk_index.rs:38`；
+- 字节偏移构建：`chunk_index.rs:361`；
+- 排序/分区/变长 offsets 路径广泛使用。
+
+#### 4.5.5 DPA 实现要点
+
+- 两阶段 scan 天然适合 4 上下文：4 个 block 组并行；
+- 输出位宽需防溢出：u32 offsets 在 >4GB 时需升级 u64；
+- 可作为其他算子的内联阶段，减少中间 buffer。
+
+#### 4.5.6 复杂度与风险
+
+- 时间：O(N)，两遍；
+- 风险：溢出、负 delta、inclusive/exclusive 边界。
+
+#### 4.5.7 使用场景
+
+- **排序/分区偏移**：由 histogram 生成每个桶/分区的写偏移。
+- **变长列 offsets**：字符串、列表、struct 的 lengths → offsets。
+- **chunk index**：Lance V2 chunk index 的累积偏移。
+- **posting skip**：倒排 posting block 的 doc/position 偏移。
+- **外部排序**：将每个 sorted run 的长度转换成输出位置。
+- **字典编码**：dictionary offsets 生成。
+
+#### 4.5.8 调用方式与示例代码
+
+```rust
+use dpa::{DpaContext, OpDescriptor, DType};
+
+// 场景 A：histogram -> partition offsets
+let counts = ctx0.submit(OpDescriptor::histogram(part_ids, num_partitions))?;
+let (offsets, total) = ctx1.submit(
+    OpDescriptor::prefix_sum(counts, /*inclusive=*/false)
+        .output_dtype(DType::U32)
+        .add_total(true)
+)?;
+// offsets.len() == num_partitions + 1
+let partition_ranges = offsets;
+
+// 场景 B：变长列 lengths -> offsets
+let lengths = dpa.register(var_len_col.lengths(), DType::U32, n)?;
+let (str_offsets, total_bytes) = ctx0.submit(
+    OpDescriptor::prefix_sum(lengths, false)
+        .output_dtype(DType::U64)
+        .add_total(true)
+)?;
+// 分配输出 buffer，再交给 Gather/Codec 使用
+let out_data = dpa.alloc(total_bytes, DType::U8)?;
+
+// 场景 C：与 RadixSort 组合，得到 stable scatter 的位置
+let hist = ctx0.submit(OpDescriptor::histogram(digits, 256))?;
+let (bucket_offsets, _) = ctx0.submit(OpDescriptor::prefix_sum(hist, false))?;
+```
+
+两阶段并行 scan 的 4 上下文编排：
+
+```rust
+// 阶段 1：4 个上下文各算本地 block sums
+let local_sums: Vec<_> = blocks
+    .into_par_iter()
+    .enumerate()
+    .map(|(i, block)| ctx[i % 4].submit(OpDescriptor::block_sum(block)))
+    .collect::<Result<Vec<_>>>()?;
+
+// 阶段 2：CPU 合并 block sums（很小）
+let block_prefix = cpu_exclusive_scan(local_sums);
+
+// 阶段 3：4 个上下文各写回块内前缀和
+blocks.into_par_iter()
+    .enumerate()
+    .map(|(i, block)| ctx[i % 4].submit(OpDescriptor::block_prefix_sum(block, block_prefix[i])))
+    .collect::<Result<Vec<_>>>()?;
+```
+
+---
+
+### 4.6 DictionaryEncode
+
+#### 4.6.1 定义
+
+对变长或定宽值做字典编码：哈希去重、分配 code、输出 dictionary 与 codes。用于字符串/字典列写入、部分索引构建。
+
+#### 4.6.2 输入输出
+
+```text
+Op: DictionaryEncode
+输入:
+  values  : Column      // BYTES + offsets，或定宽
+  validity: Option<BufferRef>
+参数:
+  hash_seed     : u64
+  max_dict_size : u32   // 超过则返回 overflow
+  code_width    : u8    // 1/2/4 字节
+输出:
+  dict_values  : BufferRef   // BYTES
+  dict_offsets : BufferRef   // U32/U64[dict_size+1]
+  codes        : BufferRef   // U8/U16/U32[N]
+  dict_size    : u32
+  overflow     : bool
+```
+
+#### 4.6.3 伪码
+
+```text
+function DictionaryEncode(values, offsets, max_dict_size, code_width):
+    table = OpenAddressingTable(capacity = next_pow2(2 * max_dict_size))
+    dict_values = []
+    dict_offsets = [0]
+    codes = array(N)
+
+    for i in 0..N:
+        if values.validity != null and not values.validity[i]:
+            codes[i] = NULL_CODE
+            continue
+
+        bytes = values.slice(offsets[i], offsets[i+1])
+        h = hash_bytes(bytes, seed)
+        slot = h & (table.capacity - 1)
+
+        while table[slot].occupied:
+            if table[slot].hash == h and bytes_equal(dict_values[table[slot].code], bytes):
+                codes[i] = table[slot].code
+                goto next_row
+            slot = (slot + 1) & (table.capacity - 1)
+
+        // 新值
+        if len(dict_values) >= max_dict_size:
+            return (overflow = true)
+        code = len(dict_values)
+        dict_values.push(bytes)
+        dict_offsets.push(dict_offsets.last() + len(bytes))
+        table[slot].occupied = true
+        table[slot].hash = h
+        table[slot].code = code
+        codes[i] = code
+
+    next_row:
+    return (dict_values, dict_offsets, codes, len(dict_values), false)
+```
+
+#### 4.6.4 源码依据
+
+- 字典编码：`rust/lance-encoding/src/encodings/logical/primitive/dict.rs`；
+- 编码器接口：`encoder.rs:147`、`:167`；
+- 写入/Compaction 路径。
+
+#### 4.6.5 DPA 实现要点
+
+- 建议先做 **哈希分桶 + code 分配**，碰撞/比较由 CPU 兜底或 DPA 线性探测；
+- 4 上下文可各自构建局部字典，再按字典合并（需要 code remap）；
+- `dict_offsets` 可用 `PrefixSum` 生成；
+- 输出 code 位宽根据 `dict_size` 选择 1/2/4 字节。
+
+#### 4.6.6 复杂度与风险
+
+- 时间：O(N) 平均；
+- 风险：哈希碰撞、字符串比较分支、字典超限、code remap 成本。
+
+#### 4.6.7 使用场景
+
+- **字符串列写入**：低基数 string 列使用字典编码，减少存储与解码成本。
+- **字典编码列**：Lance 字典编码的 dictionary/codes 生成。
+- **低基数枚举列**：状态、类别、标签等。
+- **索引构建预处理**：把字符串 key 映射为整数 code，便于后续排序/分组。
+- **Compaction 重编码**：重写数据时重新构建字典。
+- **多语言/日志字段**：重复度高的字段。
+
+#### 4.6.8 调用方式与示例代码
+
+```rust
+use dpa::{DpaContext, OpDescriptor, DType};
+
+// 输入：变长字符串列（data + offsets + validity）
+let values = dpa.register(str_col.data(), DType::BYTES, str_col.len())?;
+let offsets = dpa.register(str_col.offsets(), DType::U32, str_col.len() + 1)?;
+
+let desc = OpDescriptor::dictionary_encode(values, offsets)
+    .hash_seed(0x9E3779B97F4A7C15)
+    .max_dict_size(1 << 16)
+    .code_width(2);           // dict_size <= 65535 时用 u16
+let dict = ctx0.submit(desc)?;
+
+if dict.overflow {
+    // 字典超限，回退到普通编码
+    return plain_encode(str_col);
+}
+
+// 写 dictionary 页 + codes 页
+writer.write_dictionary(dict.dict_values, dict.dict_offsets).await?;
+writer.write_codes(dict.codes, dict.dict_size).await?;
+```
+
+4 上下文局部字典 + 合并：
+
+```rust
+// 1) 每个上下文对分片构建局部字典
+let locals: Vec<_> = shards
+    .into_par_iter()
+    .enumerate()
+    .map(|(i, shard)| ctx[i % 4].submit(OpDescriptor::dictionary_encode(
+        shard.values, shard.offsets).max_dict_size(1 << 16)))
+    .collect::<Result<Vec<_>>>()?;
+
+// 2) CPU 合并字典，得到 code remap
+let (global_dict, remaps) = merge_dictionaries(locals)?;
+
+// 3) 用 remap 修正每个分片的 codes
+for (i, local) in locals.iter().enumerate() {
+    remap_codes(local.codes, &remaps[i])?;
+}
+```
+
+与后续索引构建组合：
+
+```rust
+// 字典编码后，code 列可直接用于排序/分组
+let codes = dict.codes;
+let sorted = ctx1.submit(OpDescriptor::radix_sort(codes, 16, 8))?;
+let grouped = ctx2.submit(OpDescriptor::hash_agg(sorted.keys, &[row_ids])
+    .agg(AggSpec::BITMAP_UNION)
+    .emit_bitmap(true))?;
+```
+
+---
+
+### 4.7 CodecEncode（RLE/Bitpack/Delta）
+
+#### 4.7.1 定义
+
+对列数据做 RLE、Bitpack 或 Delta 编码。用于写入/Compaction、posting、排序 id 编码。
+
+#### 4.7.2 输入输出
+
+**RLE 编码**
+
+```text
+Op: RleEncode
+输入:
+  values : BufferRef   // 定宽 T
+参数:
+  min_run : u32        // 最小 run 长度，默认 1
+输出:
+  run_values  : BufferRef   // T[R]
+  run_lengths : BufferRef   // U32[R]
+  run_count   : u32
+```
+
+**Bitpack 编码**
+
+```text
+Op: BitpackEncode
+输入:
+  values : BufferRef   // U32/U64
+参数:
+  bit_width  : u8      // 1..64
+  chunk_size : u32     // 每块元素数，默认 1024
+输出:
+  packed      : BufferRef   // BYTES，每块 ceil(chunk_size*bit_width/8)
+  chunk_bits  : BufferRef   // U8[num_chunks]，每块实际位宽
+  num_chunks  : u32
+```
+
+**Delta 编码**
+
+```text
+Op: DeltaEncode
+输入:
+  values : BufferRef   // 有序 U32/U64
+参数:
+  output_dtype : DType // 默认同输入
+输出:
+  first_value : BufferRef   // 标量
+  deltas      : BufferRef   // U32/U64[N-1]
+```
+
+#### 4.7.3 伪码
+
+```text
+function RleEncode(values, min_run):
+    run_values = []
+    run_lengths = []
+    run_len = 1
+
+    for i in 1..len(values):
+        if values[i] == values[i-1] and run_len < MAX_RUN:
+            run_len++
+        else:
+            if run_len >= min_run:
+                run_values.push(values[i-1]); run_lengths.push(run_len)
+            else:
+                for _ in 0..run_len:
+                    run_values.push(values[i-1]); run_lengths.push(1)
+            run_len = 1
+
+    emit_last(values.last(), run_len)
+    return (run_values, run_lengths)
+
+
+function BitpackEncode(values, bit_width, chunk_size):
+    packed = []
+    chunk_bits = []
+
+    for chunk in chunks(values, chunk_size):
+        bits = max(1, max_bits_needed(chunk))   // 可被统计覆盖
+        chunk_bits.push(bits)
+        acc = 0; acc_bits = 0
+        for v in chunk:
+            acc |= (v & ((1<<bits)-1)) << acc_bits
+            acc_bits += bits
+            while acc_bits >= 8:
+                packed.push(acc & 0xFF)
+                acc >>= 8; acc_bits -= 8
+        if acc_bits > 0:
+            packed.push(acc & 0xFF)
+    return (packed, chunk_bits)
+
+
+function DeltaEncode(values):
+    first = values[0]
+    deltas = array(len(values)-1)
+    for i in 1..len(values):
+        deltas[i-1] = values[i] - values[i-1]
+    return (first, deltas)
+```
+
+#### 4.7.4 源码依据
+
+- RLE 编码：`rust/lance-encoding/src/encodings/physical/rle.rs:383`、`:668`；
+- Bitpack 编码：`rust/lance-encoding/src/encodings/physical/bitpacking.rs`（`bitpack_out_of_line`）；
+- 变长编码：`binary.rs:356`；
+- 编码接口：`encoder.rs:147`。
+
+#### 4.7.5 DPA 实现要点
+
+- RLE 是数据相关分支（相邻比较），但可做成“比较-计数-写 run”的固定流水线；
+- Bitpack 完全规则，适合固定流水线；
+- Delta 仅适用于有序输入；
+- 输出变长：先算容量或两遍扫描。
+
+#### 4.7.6 复杂度与风险
+
+- 时间：O(N)；
+- 风险：RLE 的 run 跨块边界、Bitpack 的位宽选择、Delta 溢出。
+
+#### 4.7.7 使用场景
+
+- **数据写入/Compaction**：对定宽列做 RLE/Bitpack/Delta 编码。
+- **排序 id 编码**：row id、doc id、时间戳等有序整数用 Delta。
+- **低基数整数列**：状态码、类别 id 用 Bitpack。
+- **倒排 posting**：doc id/position 的 delta + bitpack。
+- **Bitmap index 存储**：分片 id、值 id 的压缩。
+- **索引文件写盘**：BTree 页、posting 页的整数列。
+
+#### 4.7.8 调用方式与示例代码
+
+```rust
+use dpa::{DpaContext, OpDescriptor, DType};
+
+// 场景 A：RLE 编码（低基数、连续重复）
+let rle = ctx0.submit(
+    OpDescriptor::rle_encode(values_ref)
+        .min_run(1)
+)?;
+writer.write_run_values(rle.run_values, rle.run_lengths, rle.run_count)?;
+
+// 场景 B：Bitpack 编码（已知 bit width）
+let bp = ctx1.submit(
+    OpDescriptor::bitpack_encode(ids_ref, /*bit_width=*/16)
+        .chunk_size(1024)
+)?;
+writer.write_packed(bp.packed, bp.chunk_bits, bp.num_chunks)?;
+
+// 场景 C：Delta 编码（有序 row id / 时间戳）
+let delta = ctx2.submit(
+    OpDescriptor::delta_encode(sorted_ids_ref)
+        .output_dtype(DType::U32)
+)?;
+writer.write_delta(delta.first_value, delta.deltas)?;
+```
+
+根据 StatisticsScan 选择编码：
+
+```rust
+let stats = ctx0.submit(OpDescriptor::statistics(col_ref, StatMask::RUN | StatMask::BITWIDTH))?;
+
+let encoded = if stats.run_count * 4 < num_rows {
+    ctx1.submit(OpDescriptor::rle_encode(col_ref))?
+} else if stats.bit_width <= 16 {
+    ctx1.submit(OpDescriptor::bitpack_encode(col_ref, stats.bit_width))?
+} else {
+    plain_encode(col_ref)?
+};
+```
+
+与 posting 构建组合：
+
+```rust
+// 1) 对 doc id 排序
+let sorted = ctx0.submit(OpDescriptor::radix_sort(doc_ids, 32, 8))?;
+
+// 2) delta + bitpack
+let delta = ctx1.submit(OpDescriptor::delta_encode(sorted.sorted_keys))?;
+let packed = ctx2.submit(OpDescriptor::bitpack_encode(delta.deltas, 8))?;
+
+// 3) 写入 posting block
+posting_writer.write_block(delta.first_value, packed.packed)?;
+```
+
+---
+
+### 4.8 BitmapBuild/Combine
+
+#### 4.8.1 定义
+
+构建 Roaring 风格位图，并对多个位图做 AND/OR/ANDNOT/XOR。用于 Bitmap 索引、删除向量、prefilter、索引合并。
+
+#### 4.8.2 输入输出
+
+```text
+Op: BitmapBuild
+输入:
+  row_ids : BufferRef   // U32/U64，可无序
+参数:
+  row_base  : u64
+  container : AUTO | ARRAY | BITMAP | RUN
+输出:
+  bitmap : BufferRef    // 序列化位图
+  cardinality : u64
+```
+
+```text
+Op: BitmapCombine
+输入:
+  bitmap_a : BufferRef
+  bitmap_b : BufferRef
+参数:
+  op : AND | OR | ANDNOT | XOR
+输出:
+  bitmap_out : BufferRef
+  cardinality : u64
+```
+
+位图序列化格式：
+
+```text
+struct Bitmap {
+    num_containers : u32,
+    containers     : Container[num_containers],
+}
+
+struct Container {
+    key          : u16,     // 高 16 位
+    kind         : u8,      // 0=ARRAY, 1=BITMAP, 2=RUN
+    cardinality  : u16,
+    data_len     : u32,
+    data         : bytes,   // ARRAY: u16[]; BITMAP: 1024 words; RUN: (u16 start,u16 len)[]
+}
+```
+
+#### 4.8.3 伪码
+
+```text
+function BitmapBuild(row_ids, row_base):
+    // 1. 分容器
+    for id in row_ids:
+        key = (id - row_base) >> 16
+        low = (id - row_base) & 0xFFFF
+        container[key].append(low)
+
+    // 2. 每个容器选择最优编码
+    for key, values in container:
+        sort(values)
+        dedup(values)
+        if is_run_dense(values):
+            emit RUN(values_to_runs(values))
+        else if len(values) <= 4096:
+            emit ARRAY(values)
+        else:
+            bits = zeros(1024 words)
+            for v in values: bits[v>>6] |= 1 << (v & 63)
+            emit BITMAP(bits)
+    return serialize(containers)
+
+
+function BitmapCombine(a, b, op):
+    out = []
+    keys = merge_keys(a.keys, b.keys)
+    for key in keys:
+        ca = a.get(key) or EMPTY
+        cb = b.get(key) or EMPTY
+        switch op:
+            case AND:    out.push(combine_and(ca, cb))
+            case OR:     out.push(combine_or(ca, cb))
+            case ANDNOT: out.push(combine_andnot(ca, cb))
+            case XOR:    out.push(combine_xor(ca, cb))
+    return serialize(out)
+
+
+function combine_and(ca, cb):
+    // 统一转 BITMAP 或 ARRAY，按容器类型选择最优路径
+    if ca.kind == ARRAY and cb.kind == ARRAY:
+        return array_intersect(ca.values, cb.values)
+    return bitmap_and(to_bitmap(ca), to_bitmap(cb))
+```
+
+#### 4.8.4 源码依据
+
+- Bitmap 索引构建/合并：`rust/lance-index/src/scalar/bitmap.rs:1352`、`:1679`；
+- `RowAddrTreeMap`：`rust/lance-select/src/mask.rs:297`；
+- `bitmap_to_ranges` / `ranges_to_bitmap`：`mask.rs:974`、`:983`；
+- 删除位图/fragment reuse：`dataset/index/frag_reuse.rs:124`。
+
+#### 4.8.5 DPA 实现要点
+
+- 容器级并行，每个容器独立处理；
+- ARRAY/BITMAP/RUN 三种编码的转换逻辑固定；
+- 4 上下文可按容器 key 范围分片；
+- 输出序列化需要先算总长度或两遍扫描。
+
+#### 4.8.6 复杂度与风险
+
+- 时间：O(N + containers)；
+- 风险：容器类型转换、稀疏/稠密切换阈值、序列化格式兼容性。
+
+#### 4.8.7 使用场景
+
+- **Bitmap 索引构建**：value → row bitmap。
+- **删除向量（deletion vector）**：维护删除行集合，并与查询结果求交。
+- **Prefilter 合并**：多个索引结果的 AND/OR/ANDNOT。
+- **Fragment reuse**：合并多版本删除位图，得到可复用行集合。
+- **索引 shard 合并**：多个 shard 的 posting bitmap 合并。
+- **Compaction 过滤**：排除已删除行。
+- **多条件查询**：标量索引结果与向量索引候选集合合并。
+
+#### 4.8.8 调用方式与示例代码
+
+```rust
+use dpa::{DpaContext, OpDescriptor, BitmapOp, DType};
+
+// 场景 A：从 row id 构建 bitmap
+let row_ids = dpa.register(batch.column("_rowaddr").data(), DType::U64, n)?;
+let bm = ctx0.submit(
+    OpDescriptor::bitmap_build(row_ids)
+        .row_base(0)
+        .container(Container::Auto)
+)?;
+bitmap_index_writer.write(&bm.bitmap)?;
+
+// 场景 B：删除位图与索引结果求交
+let candidates = vector_index.search(query)?;     // bitmap
+let combined = ctx1.submit(
+    OpDescriptor::bitmap_combine(candidates.bitmap, deleted.bitmap)
+        .op(BitmapOp::AndNot)
+)?;
+let result = ctx2.submit(
+    OpDescriptor::gather(Selection::Bitmap { addr: combined.addr, row_base: 0 }, &columns)
+)?;
+
+// 场景 C：多索引结果 OR / AND
+let mut acc = ctx0.submit(OpDescriptor::bitmap_build(row_ids_a))?;
+for bm in [row_ids_b, row_ids_c] {
+    acc = ctx0.submit(OpDescriptor::bitmap_combine(acc.bitmap, bm).op(BitmapOp::Or))?;
+}
+```
+
+Fragment reuse 合并：
+
+```rust
+// 1) 收集多版本删除位图
+let mut deletion = ctx0.submit(OpDescriptor::bitmap_build(empty))?;
+for version in versions {
+    let bm = ctx0.submit(OpDescriptor::bitmap_build(version.deleted_row_ids))?;
+    deletion = ctx0.submit(
+        OpDescriptor::bitmap_combine(deletion.bitmap, bm.bitmap).op(BitmapOp::Or)
+    )?;
+}
+
+// 2) 与可复用行集合求交
+let reusable = ctx1.submit(
+    OpDescriptor::bitmap_combine(all_rows.bitmap, deletion.bitmap).op(BitmapOp::AndNot)
+)?;
+
+// 3) 用 bitmap 驱动 Gather
+let rows = ctx2.submit(OpDescriptor::gather(
+    Selection::Bitmap { addr: reusable.addr, row_base: 0 }, &batch.columns()))?;
+```
+
+---
+
+### 4.9 VectorNearest（ArgMin/LUT）
+
+#### 4.9.1 定义
+
+两个模式：
+
+1. `FixedPointArgMin`：int8/int16 向量对质心表做定点距离，输出最近质心或 top-K 候选；
+2. `LutArgMin`：PQ 子空间查表 + argmin，输出 PQ codes 或扫描距离。
+
+用于 IVF 分区分配、PQ 编码、量化检索。
+
+#### 4.9.2 输入输出
+
+**FixedPointArgMin**
+
+```text
+Op: FixedPointArgMin
+输入:
+  vectors   : BufferRef   // I8/I16[N, D]
+  centroids : BufferRef   // I8/I16[K, D]
+参数:
+  metric    : L2 | DOT
+  top_k     : u8          // 默认 1
+  scale     : Q16.16      // 定点缩放，可选
+  dim       : u32
+输出:
+  ids       : BufferRef   // U32[N * top_k]
+  dists     : BufferRef   // I32[N * top_k] 或 I64
+  candidate_count : u32   // 实际候选数
+```
+
+**LutArgMin（ENCODE 模式）**
+
+```text
+Op: LutArgMinEncode
+输入:
+  vectors   : BufferRef   // I8[N, D]
+  codebooks : BufferRef   // I8[M, 256, Ds]
+参数:
+  num_subvectors : u32    // M
+  sub_dim        : u32    // Ds
+  metric         : L2 | DOT
+输出:
+  codes     : BufferRef   // U8[N, M]
+  dists     : BufferRef   // I32[N]
+```
+
+**LutArgMin（SCAN 模式）**
+
+```text
+Op: LutArgMinScan
+输入:
+  lut   : BufferRef   // I16[M, 256]
+  codes : BufferRef   // U8[N, M]
+参数:
+  num_subvectors : u32
+输出:
+  dists : BufferRef   // I32[N]
+```
+
+#### 4.9.3 伪码
+
+```text
+function FixedPointArgMin(vectors, centroids, dim, K, top_k, metric):
+    for n in 0..N:
+        best[0..top_k] = {dist=INF, id=0}
+        for k in 0..K:
+            acc = 0
+            for d in 0..dim:
+                a = vectors[n*dim + d]
+                b = centroids[k*dim + d]
+                if metric == L2:
+                    diff = a - b
+                    acc += diff * diff
+                else: // DOT
+                    acc += a * b
+            insert_topk(best, acc, k, top_k)
+        for t in 0..top_k:
+            ids[n*top_k + t] = best[t].id
+            dists[n*top_k + t] = best[t].dist
+    return (ids, dists)
+
+
+function LutArgMinEncode(vectors, codebooks, M, Ds):
+    for n in 0..N:
+        total = 0
+        for m in 0..M:
+            best = INF; best_c = 0
+            for c in 0..256:
+                acc = 0
+                for d in 0..Ds:
+                    a = vectors[n*(M*Ds) + m*Ds + d]
+                    b = codebooks[m*256*Ds + c*Ds + d]
+                    diff = a - b
+                    acc += diff * diff
+                if acc < best:
+                    best = acc; best_c = c
+            codes[n*M + m] = best_c
+            total += best
+        dists[n] = total
+    return (codes, dists)
+
+
+function LutArgMinScan(lut, codes, M):
+    for n in 0..N:
+        acc = 0
+        for m in 0..M:
+            acc += lut[m*256 + codes[n*M + m]]
+        dists[n] = acc
+    return dists
+```
+
+#### 4.9.4 源码依据
+
+- IVF 分配：`rust/lance-index/src/vector/kmeans.rs:339`、`:1393`；
+- PQ 编码：`vector/pq.rs:500`；LUT：`:356`；
+- LUT 距离：`:412`；
+- Hamming/KMode：`kmeans.rs:504`、`lance-linalg/src/distance/hamming.rs:31`。
+
+#### 4.9.5 DPA 实现要点
+
+- 定点距离用 int32 累加，注意溢出：`dim × 255²` 在 dim ≤ 33k 时 int32 安全；int16 需 int64；
+- 质心表可常驻 SRAM 或分 tile 加载；
+- 4 上下文按向量块并行；
+- top-K 插入可用小根堆或有序候选数组；
+- FP32 训练留在 CPU；DPA 可做 top-K 候选，CPU 精排。
+
+#### 4.9.6 复杂度与风险
+
+- 时间：O(N × K × D) 或 O(N × M × 256 × Ds)；
+- 风险：定点精度改变 argmin；需 top-K + FP32 rerank；LUT 表过大时需 tiling。
+
+#### 4.9.7 使用场景
+
+- **IVF 分区分配**：`compute_partitions` 对每个向量找最近质心。
+- **IVF 训练加速**：kmeans 分配阶段用定点 top-K 候选，CPU 精排。
+- **PQ 编码**：码本固定后，对每个子向量找最近码字。
+- **量化检索**：SQ8/BQ/PQ 的批量距离计算与 Top-K。
+- **重排序（rerank）候选生成**：先用定点粗排，再用 FP32 精排。
+- **聚类/去重**：按最近质心分组。
+- **Hamming 索引**：`UInt8 + Hamming` 的 KMode 训练/分配。
+
+#### 4.9.8 调用方式与示例代码
+
+```rust
+use dpa::{DpaContext, OpDescriptor, Metric, DType};
+
+// 场景 A：IVF 分区分配（int8 向量 + int8 质心）
+let vectors = dpa.register(vec_i8.data(), DType::I8, n * dim)?;
+let centroids = dpa.register(centroids_i8.data(), DType::I8, k * dim)?;
+
+let desc = OpDescriptor::fixed_point_argmin(vectors, centroids)
+    .dim(dim as u32)
+    .metric(Metric::L2)
+    .top_k(4)                 // 输出 4 个候选，供 CPU 精排
+    .scale(q16_scale);
+let cand = ctx0.submit(desc)?;
+
+// CPU 用 FP32 精排候选，保证分区质量
+let part_ids = cpu_rerank_topk(&cand.ids, &cand.dists, &centroids_f32, &vectors_f32)?;
+
+// 场景 B：PQ 编码（码本固定）
+let pq_codes = ctx1.submit(
+    OpDescriptor::lut_argmin_encode(vectors_i8, codebooks_i8)
+        .num_subvectors(m as u32)
+        .sub_dim(ds as u32)
+        .metric(Metric::L2)
+)?;
+pq_writer.write_codes(pq_codes.codes, pq_codes.dists)?;
+
+// 场景 C：PQ 扫描（查询时或离线评估）
+let dists = ctx2.submit(
+    OpDescriptor::lut_argmin_scan(query_lut_i16, codes_u8)
+        .num_subvectors(m as u32)
+)?;
+let topk = ctx3.submit(OpDescriptor::top_k_select(dists, 10))?;
+```
+
+4 上下文分块分配：
+
+```rust
+// 将向量按行分块，4 个上下文并行做 top-K 候选
+let candidates: Vec<_> = vec_chunks
+    .into_par_iter()
+    .enumerate()
+    .map(|(i, chunk)| ctx[i % 4].submit(
+        OpDescriptor::fixed_point_argmin(chunk, centroids)
+            .top_k(2)
+            .metric(Metric::L2)))
+    .collect::<Result<Vec<_>>>()?;
+
+// CPU 合并候选并精排
+let part_ids = cpu_rerank_candidates(candidates, &centroids_f32)?;
+```
+
+> 说明：`LutArgMinEncode` 的码本通常由 CPU 训练；DPA 只负责码本固定后的编码，这是精度风险最低的用法。
+
+---
+
+### 4.10 QuantizePack（SQ/BQ/RQ）
+
+#### 4.10.1 定义
+
+把向量量化为 SQ8/SQ4、二值 BQ/RaBitQ，并打包输出。用于 SQ/BQ/PQ/RQ 索引构建、查询端量化、DPA 定点化预处理。
+
+#### 4.10.2 输入输出
+
+**SQ 量化**
+
+```text
+Op: QuantizeSQ
+输入:
+  vectors   : BufferRef   // I16/I32[N, D]（已预缩放）或 F32（仅 CPU 预处理）
+参数:
+  bits        : u8        // 4 或 8
+  inv_scale   : I32       // Q16.16，每维或全局
+  zero_point  : I32
+  dim         : u32
+  per_dim     : bool      // inv_scale 是否按维
+输出:
+  codes       : BufferRef   // U8[N, D] 或 packed
+  scales      : BufferRef   // I32[D]（per_dim）或标量
+```
+
+**BQ 二值化**
+
+```text
+Op: BinarizePack
+输入:
+  vectors   : BufferRef   // F32[N, D] 的位模式
+参数:
+  threshold : u32         // F32 位模式；默认 +0.0
+  mode      : SIGN | THRESHOLD
+  dim       : u32
+输出:
+  bits      : BufferRef   // BYTES，ceil(D/8) per vector
+  dim       : u32
+```
+
+**RaBitQ 符号打包**
+
+```text
+Op: RabitPack
+输入:
+  rotated   : BufferRef   // I16[N, D] 旋转后
+参数:
+  dim       : u32
+输出:
+  bits      : BufferRef   // BYTES，ceil(D/8) per vector
+```
+
+#### 4.10.3 伪码
+
+```text
+function QuantizeSQ(vectors, dim, bits, inv_scale, zero_point, per_dim):
+    max_q = (1 << bits) - 1
+    for n in 0..N:
+        for d in 0..dim:
+            s = per_dim ? inv_scale[d] : inv_scale
+            x = vectors[n*dim + d]
+            // 定点乘法 + 四舍五入 + 饱和
+            v = ((x - zero_point) * s + (1<<15)) >> 16
+            if v < 0: v = 0
+            if v > max_q: v = max_q
+            codes[n*dim + d] = v
+    return codes
+
+
+function BinarizePack(vectors, dim, threshold, mode):
+    for n in 0..N:
+        word = 0
+        for d in 0..dim:
+            bits = vectors[n*dim + d]   // F32 位模式
+            if mode == SIGN:
+                bit = (bits >> 31) & 1
+            else:
+                bit = (bits > threshold) ? 1 : 0
+            word |= bit << (d & 7)
+            if (d & 7) == 7:
+                out.push(word); word = 0
+        if (dim & 7) != 0:
+            out.push(word)
+    return out
+
+
+function RabitPack(rotated, dim):
+    // 与 BinarizePack(SIGN) 相同，但输入是旋转后的定点值
+    for n in 0..N:
+        word = 0
+        for d in 0..dim:
+            bit = rotated[n*dim + d] >= 0 ? 1 : 0
+            word |= bit << (d & 7)
+            if (d & 7) == 7:
+                out.push(word); word = 0
+        if (dim & 7) != 0:
+            out.push(word)
+    return out
+```
+
+#### 4.10.4 源码依据
+
+- SQ：`rust/lance-index/src/vector/sq.rs:202`、`scale_to_u8`，`:244`；
+- BQ：`vector/bq.rs:37`、`binary_quantization`，`:67`；
+- RaBitQ：`vector/bq/builder.rs:72`（`pack_sign_bits`）、`:437`（`codes_res_dot_dists`）。
+
+#### 4.10.5 DPA 实现要点
+
+- SQ 的 scale/zero_point 由 CPU 预计算为定点；DPA 只做整数乘移、round、clamp；
+- BQ 的 sign 模式直接取 IEEE 符号位，是纯位操作；threshold 模式需要浮点比较，建议 CPU 预处理阈值或仅支持 sign；
+- 输出按位打包，注意位序（LSB-first）与 Lance 格式一致；
+- 4 上下文按向量块并行。
+
+#### 4.10.6 复杂度与风险
+
+- 时间：O(N × D)；
+- 风险：定点舍入误差、饱和边界、NaN/Inf（BQ sign 模式下 NaN 符号位仍可定义）、位序兼容性。
+
+#### 4.10.7 使用场景
+
+- **SQ8/SQ4 索引构建**：写入/重建 SQ 索引时批量量化。
+- **BQ 索引构建**：把 FP32 向量二值化为 sign bits。
+- **RaBitQ 构建**：旋转后定点向量的符号位打包。
+- **查询端量化**：查询向量按同一 scale 量化后交给 DPA 打分。
+- **Compaction 重编码**：重写向量列时重新量化。
+- **分块离线预处理**：把 FP32 数据预先转成 int8/int16，供后续 DPA 定点距离使用。
+
+#### 4.10.8 调用方式与示例代码
+
+```rust
+use dpa::{DpaContext, OpDescriptor, QuantMode, DType};
+
+// 场景 A：SQ8 量化
+// CPU 先根据训练/统计结果计算 per-dim inv_scale 与 zero_point（Q16.16）
+let inv_scale = dpa.register(scale_q16.data(), DType::I32, dim)?;
+let zero_point = dpa.register(zp_i32.data(), DType::I32, dim)?;
+let vectors_i16 = dpa.register(vec_i16.data(), DType::I16, n * dim)?;
+
+let sq = ctx0.submit(
+    OpDescriptor::quantize_sq(vectors_i16, /*bits=*/8)
+        .inv_scale(inv_scale)
+        .zero_point(zero_point)
+        .per_dim(true)
+        .dim(dim as u32)
+)?;
+sq_writer.write_codes(sq.codes, sq.scales)?;
+
+// 场景 B：BQ 二值化（符号位）
+let vectors_f32 = dpa.register(vec_f32.data(), DType::F32, n * dim)?;
+let bq = ctx1.submit(
+    OpDescriptor::binarize_pack(vectors_f32)
+        .mode(QuantMode::Sign)
+        .dim(dim as u32)
+)?;
+bq_writer.write_bits(bq.bits)?;
+
+// 场景 C：RaBitQ 符号打包（旋转后的 int16 向量）
+let rotated_i16 = dpa.register(rotated.data(), DType::I16, n * dim)?;
+let rbq = ctx2.submit(
+    OpDescriptor::rabit_pack(rotated_i16).dim(dim as u32)
+)?;
+rabitq_writer.write_bits(rbq.bits)?;
+```
+
+与查询/训练链路组合：
+
+```rust
+// 写入侧：先量化，再建索引
+let sq = ctx0.submit(OpDescriptor::quantize_sq(vec_i16, 8)
+    .inv_scale(scale).zero_point(zp).per_dim(true).dim(dim))?;
+
+// 索引构建侧：用 SQ codes 做定点距离
+let codes_ref = dpa.register(sq.codes, DType::U8, n * dim)?;
+let index = ctx1.submit(OpDescriptor::build_sq_index(codes_ref, dim))?;
+
+// 查询侧：查询向量用同一 scale 量化
+let q_codes = ctx2.submit(OpDescriptor::quantize_sq(query_i16, 8)
+    .inv_scale(scale).zero_point(zp).per_dim(true).dim(dim))?;
+
+// 用定点距离打分
+let dists = ctx3.submit(OpDescriptor::fixed_point_l2(q_codes, codes_ref, dim))?;
+```
+
+> 说明：SQ 的 scale/zero_point 必须由 CPU 预计算并保持与查询端一致；BQ 的 `Sign` 模式是纯符号位操作，精度风险最低；`Threshold` 模式涉及浮点比较，建议第一版只支持 `Sign`。
+
+---
+
+## 5. 其余算子简表
+
+| 算子 | 任务占比 | 通用性 | 定义 | 源码依据 |
+|---|---|---|---|---|
+| `PostingCodec` | ★3.5 | ★4 | PFOR/varint/delta 编解码 | `scalar/inverted/encoding.rs:32`、`:918`、`:527` |
+| `HashJoin/Probe` | ★3.5 | ★4.5 | 批量 hash 探测，输出匹配对/位图 | `dataset/hash_joiner.rs:40`、`:284` |
+| `RowAddrRemap` | ★3.5 | ★3.5 | row address/row id 重映射 | `optimize/remapping.rs:161`、`rowids.rs:99` |
+| `BloomBuild` | ★3 | ★4 | 批量 hash + 置位 | `scalar/bloomfilter.rs:746` |
+| `BBoxAgg/Sort` | ★2 | ★2.5 | bbox 聚合、空间排序 | `scalar/rtree.rs:954`、`:1002` |
+| `SuffixArrayBuild` | ★2 | ★2 | 后缀数组、rank/select | `scalar/fmindex.rs:389`、`:195` |
+| `Checksum/Integrity` | ★2 | ★3 | CRC/校验 | 预留能力 |
+
+建议：第 11–17 名作为第二批，优先做 `PostingCodec` 解码、`HashJoin/Probe`、`RowAddrRemap`。
+
+---
+
+## 6. 明确不建议下沉的离线部分
+
+| 部分 | 原因 |
+|---|---|
+| FTS 分词/tokenizer | 字符串、变长、分支密集 |
+| zstd/lz4 编码 | 搜索/匹配分支多，DPA 不适合 |
+| HNSW 图构建 | 随机访问、指针追逐、分支密集 |
+| FP32 kmeans 训练/质心更新 | 无 FPU；只能做候选/定点近似 |
+| FM 后缀数组构建 | 复杂算法、gather 密集，收益不确定 |
+| cleanup 孤儿文件扫描 | IO/对象存储为主，计算占比低 |
+| 查询规划、事务、元数据 | 控制面，不是数据面 |
+
+---
+
+## 7. 4 并发 DPA 的离线编排建议
+
+### 7.1 写入 / Compaction 流水线
+
+```text
+Ctx0: StatisticsScan
+Ctx1: DictionaryEncode / CodecEncode
+Ctx2: CodecEncode
+Ctx3: DataMove 写回
+```
+
+按列块并行；CPU 负责 zstd 压缩与文件组织。
+
+### 7.2 标量索引构建流水线
+
+```text
+CPU: 扫描 + 取样
+Ctx0..3: RadixSortByKey（4 个有序 run）
+Ctx0..3: MergeSortedRuns（4 路归并）
+Ctx0..3: HashAgg / BitmapBuild / BTree 分页
+```
+
+4 个上下文正好对应 4 个 sorted run。
+
+### 7.3 向量索引构建流水线
+
+```text
+CPU: 采样 + FP32 kmeans 训练 + PQ 码本训练
+Ctx0..3: Gather → QuantizePack → FixedPointArgMin/LutArgMin
+         → Histogram → PrefixSum → RadixPartition → Gather → DataMove
+```
+
+4 个上下文按向量块或分区并行；直方图本地统计后 CPU 合并。
+
+### 7.4 维护 / 合并流水线
+
+```text
+Ctx0..3: RowAddrRemap → BitmapCombine → Gather/Permute → DataMove
+```
+
+适合 Compaction、fragment reuse、索引 shard 合并。
+
+### 7.5 调度原则
+
+- 批次要大（建议 ≥64K 行/描述符），4 并发下描述符开销必须摊薄；
+- 每个上下文维护本地 histogram/统计，CPU 合并，避免原子竞争；
+- 全局 barrier 尽量少（排序/分区一次即可）；
+- 双缓冲，CPU 准备数据与 DPA 计算重叠。
+
+---
+
+## 8. 最小落地算子集（建议第一版）
+
+1. `StatisticsScan`
+2. `RadixSortByKey` + `MergeSortedRuns`
+3. `Gather/Permute`（扩展现有 Gather）
+4. `PrefixSum/Offsets`
+5. `HashAgg/GroupBy`（扩展 Bitmap 聚合）
+6. `BitmapBuild/Combine`
+7. `CodecEncode`（RLE/Bitpack）
+8. `DictionaryEncode`
+9. `QuantizePack` + `VectorNearest`
+
+这 9 个算子覆盖：
+
+- 所有写入/Compaction 的编码与统计；
+- 所有标量索引构建的排序、分组、位图；
+- 向量索引的量化、分配、shuffle；
+- Compaction/remap 的地址维护。
+
+---
+
+## 9. 风险与验证
+
+### 9.1 风险清单
+
+1. **定点精度**：int16 质心/码本会改变 argmin，必须 top-K + CPU 精排。
+2. **哈希一致性**：Bloom/HashAgg/字典编码必须与 Lance 现有 hash/seed 逐位一致。
+3. **可变输出**：RLE/字典/Bitpack 输出长度不定，需要容量预判或两遍扫描。
+4. **barrier 成本**：排序/分区需要全局 offsets，4 并发下批次太小会被同步开销吃掉。
+5. **确定性**：HashAgg 输出必须按 key 排序；Top-K tie-break 必须固定。
+6. **NULL/NaN**：浮点列统计与过滤语义复杂，建议保留 CPU。
+7. **内存带宽**：所有算子应直接消费已 DMA 到共享内存的页，避免额外拷贝。
+
+### 9.2 验证建议
+
+- 用 Lance metrics 观察索引构建各阶段耗时、`index_comparisons`、`bytes_read`；
+- 对同一数据集分别跑 CPU 与 DPA backend，比较吞吐、能效、端到端延迟；
+- 重点回归：NULL、全 NULL、空集合、多 fragment、删除位图、fragment reuse；
+- 向量路径额外验证：recall、partition balance、PQ 重构误差；
+- 索引构建额外验证：排序稳定性、分组确定性、位图序列化兼容性。
+
+---
+
+## 附录 A：统一描述符示例
+
+```text
+OpDescriptor {
+    op: RADIX_SORT_BY_KEY,
+    inputs: [
+        BufferRef { addr: 0x1000, len_bytes: 4*N, dtype: U32, elem_count: N },
+        BufferRef { addr: 0x2000, len_bytes: 1*N, dtype: U8,  elem_count: N },
+    ],
+    outputs: [
+        BufferRef { addr: 0x3000, len_bytes: 4*N, dtype: U32, elem_count: N },
+        BufferRef { addr: 0x4000, len_bytes: 4*N, dtype: U32, elem_count: N },
+        BufferRef { addr: 0x5000, len_bytes: 4*257, dtype: U32, elem_count: 257 },
+    ],
+    params: {
+        key_bits: 32,
+        radix_bits: 8,
+        descending: false,
+        nulls_first: false,
+        stable: true,
+    },
+    selection: ALL,
+    flags: FLAG_STABLE | FLAG_LITTLE_ENDIAN,
+}
+```
+
+---
+
+## 附录 B：源码索引
+
+| 主题 | 源码位置 |
+|---|---|
+| 标量索引按值排序 | `rust/lance/src/index/scalar.rs:144` |
+| 外部排序 spilling | `rust/lance/src/index/scalar.rs:168` |
+| 编码统计 | `rust/lance-encoding/src/statistics.rs:18`、`:48` |
+| 编码选择使用统计 | `rust/lance-encoding/src/compression.rs:184`、`:383`、`:657` |
+| RLE 编码 | `rust/lance-encoding/src/encodings/physical/rle.rs:383`、`:668` |
+| Bitpack 编解码 | `rust/lance-encoding/src/encodings/physical/bitpacking.rs` |
+| 字典编码 | `rust/lance-encoding/src/encodings/logical/primitive/dict.rs` |
+| Bitmap 索引 | `rust/lance-index/src/scalar/bitmap.rs:1352`、`:1679` |
+| BTree 索引 | `rust/lance-index/src/scalar/btree.rs`、`btree/flat.rs:57` |
+| ZoneMap/Bloom | `rust/lance-index/src/scalar/zoned.rs:92`、`zonemap.rs:912`、`bloomfilter.rs:746` |
+| FTS 倒排 | `rust/lance-index/src/scalar/inverted/builder.rs:1355`、`encoding.rs:32`、`:918` |
+| Ngram | `rust/lance-index/src/scalar/ngram.rs:1139` |
+| FM-Index | `rust/lance-index/src/scalar/fmindex.rs:389`、`:195` |
+| RTree | `rust/lance-index/src/scalar/rtree.rs:954`、`:1002` |
+| 向量 kmeans | `rust/lance-index/src/vector/kmeans.rs:793`、`:1393` |
+| PQ 构建/编码 | `rust/lance-index/src/vector/pq.rs:452`、`:500` |
+| SQ 量化 | `rust/lance-index/src/vector/sq.rs:202`、`:244` |
+| BQ/RaBitQ | `rust/lance-index/src/vector/bq.rs:37`、`bq/builder.rs:72`、`:437` |
+| 向量 shuffle | `rust/lance-index/src/vector/ivf/shuffler.rs:635`、`v3/shuffler.rs:428` |
+| HNSW 构建 | `rust/lance-index/src/vector/hnsw/builder.rs:1364` |
+| 索引合并 | `rust/lance-index/src/vector/distributed/index_merger.rs:676` |
+| 数据集统计 | `rust/lance/src/dataset/statistics.rs:37` |
+| Remap | `rust/lance/src/dataset/optimize/remapping.rs:161`、`rowids.rs:99` |
+| Take/Gather | `rust/lance/src/io/exec/take.rs:425` |
+| RowAddrMask | `rust/lance-select/src/mask.rs:40`、`:297`、`:974`、`:983` |
+| mem_wal flush | `rust/lance/src/dataset/mem_wal/memtable/flush.rs` |
+| cleanup | `rust/lance/src/dataset/cleanup.rs` |
